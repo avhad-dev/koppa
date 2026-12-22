@@ -160,6 +160,26 @@ print(b.recv(100).decode())
     }
 
     #[test]
+    fn sandbox_crashes_leave_nothing_on_the_host() {
+        // A one-byte limit is the only one that also stops piped core dumps.
+        // Asking for zero, which would turn those on again, seems to succeed.
+        let script = r#"
+import resource as r
+assert r.getrlimit(r.RLIMIT_CORE) == (1, 1)
+r.setrlimit(r.RLIMIT_CORE, (0, 0))
+r.prlimit(0, r.RLIMIT_CORE, (0, 0))
+assert r.getrlimit(r.RLIMIT_CORE) == (1, 1)
+r.setrlimit(r.RLIMIT_NOFILE, (100, 100))
+assert r.getrlimit(r.RLIMIT_NOFILE) == (100, 100)
+print("limits-checked")
+"#;
+        let argv = ["python3".to_string(), "-c".into(), script.into()];
+        let o = sandbox().run(&argv, None, &Limits::default(), || false);
+        let out = text(&o.unwrap());
+        assert!(out.contains("limits-checked"), "{out}");
+    }
+
+    #[test]
     fn sandbox_has_its_own_session() {
         // Otherwise a command could type into the owner's terminal. A session
         // that started outside the PID namespace shows up as 0.
@@ -289,5 +309,91 @@ print(b.recv(100).decode())
     #[ignore = "helper run by sandbox_missing_backend_fails_closed"]
     fn child_probe() {
         sandbox().probe().unwrap();
+    }
+
+    #[test]
+    fn landlock_is_applied_with_a_narrow_policy() {
+        // The mounts allow this write and only Landlock's rules do not, so it
+        // shows which policy commands really get.
+        let script = "test -w /proc/self/oom_score_adj && ! echo 500 > /proc/self/oom_score_adj";
+        let o = sh(script, None, &Limits::default());
+        assert_eq!(o.code, Some(0), "{}", text(&o));
+        assert!(text(&o).contains("Permission denied"), "{}", text(&o));
+    }
+
+    /// Landlock alone, without bubblewrap in front of it.
+    fn confined(layers: usize, script: &str, write: &Path) -> std::process::Output {
+        let read = ["/nix", "/usr", "/bin", "/lib", "/lib64", "/proc", "/dev"];
+        let policy = serde_json::json!({"memory": 4u64 << 30, "processes": 4096, "file": 1 << 20,
+                                        "read": read, "write": [write, Path::new("/dev/null")]});
+        let koppa = env!("CARGO_BIN_EXE_koppa");
+        // Each layer has to be able to start the next one.
+        let mut policy = policy;
+        let read = policy["read"].as_array_mut().unwrap();
+        read.push(koppa.into());
+        // A sibling the command may read, though the file system would let it write.
+        if let Some(outer) = write.parent().map(|p| p.join("readable")) {
+            read.extend(outer.exists().then(|| serde_json::json!(outer)));
+        }
+        let mut c = std::process::Command::new(koppa);
+        for layer in 0..layers {
+            if layer > 0 {
+                c.arg(koppa);
+            }
+            c.arg("__confine").arg(policy.to_string());
+        }
+        c.args(["sh", "-c", script]).output().unwrap()
+    }
+
+    #[test]
+    fn landlock_denies_without_the_help_of_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, out) = (dir.path().join("ws"), dir.path().join("out"));
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(&out, "before").unwrap();
+        let readable = dir.path().join("readable");
+        std::fs::create_dir(&readable).unwrap();
+        std::fs::write(readable.join("f"), "kept").unwrap();
+        let r = readable.display();
+        assert_eq!(confined(1, &format!("cat {r}/f"), &ws).stdout, b"kept");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (w, o) = (ws.display(), out.display());
+        let ok = confined(1, &format!("echo a > {w}/a && cat {w}/a && rm {w}/a"), &ws);
+        assert_eq!(ok.stdout, b"a\n", "{ok:?}");
+        for denied in [
+            format!("cat {o}"),
+            format!("echo x > {o}"),
+            format!("mv {o} {w}/"),
+            format!("echo x > {r}/f"),
+            format!("echo x > {r}/new"),
+            format!("rm -f {r}/f"),
+            format!("ls {}", dir.path().display()),
+            format!("ln -s {o} {w}/link; cat {w}/link"),
+            format!("exec bash -c 'echo > /dev/tcp/127.0.0.1/{port}'"),
+        ] {
+            let r = confined(1, &denied, &ws);
+            let said = String::from_utf8_lossy(&r.stderr).to_lowercase();
+            assert!(
+                !r.status.success() && said.contains("permission denied"),
+                "{denied}: {r:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&out).unwrap(), b"before");
+    }
+
+    #[test]
+    fn landlock_that_cannot_be_enforced_runs_nothing() {
+        // The kernel stacks at most 16 policies: a real way for it to refuse.
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let script = format!("touch {}", ran.display());
+        let r = confined(17, &script, dir.path());
+        let said = String::from_utf8_lossy(&r.stderr).to_string();
+        assert_eq!(r.status.code(), Some(125), "{said}");
+        assert!(said.contains("cannot confine: Landlock"), "{said}");
+        assert!(!ran.exists());
+        assert!(confined(16, &script, dir.path()).status.success());
+        assert!(ran.exists());
     }
 }

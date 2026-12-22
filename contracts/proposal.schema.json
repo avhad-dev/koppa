@@ -4,15 +4,60 @@
   "description": "What an external provider writes to stdout. A request, never an authorization.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version"],
+  "required": [
+    "version"
+  ],
   "properties": {
-    "version": { "const": 1 },
+    "version": {
+      "const": 1
+    },
     "call": {
       "type": "object",
-      "required": ["tool"],
-      "properties": { "tool": { "type": "string" } }
+      "required": [
+        "tool"
+      ],
+      "properties": {
+        "tool": {
+          "type": "string"
+        }
+      }
     },
-    "finish": { "type": "string" }
+    "finish": {
+      "type": "string"
+    },
+    "usage": {
+      "description": "Optional consumption report. Leave out what is not known.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "cost_microusd": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      }
+    }
   },
-  "oneOf": [{ "required": ["call"] }, { "required": ["finish"] }]
+  "oneOf": [
+    {
+      "required": [
+        "call"
+      ]
+    },
+    {
+      "required": [
+        "finish"
+      ]
+    }
+  ]
 }

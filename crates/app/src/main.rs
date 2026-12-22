@@ -11,7 +11,7 @@ use koppa_runtime::{backup, confine};
 use koppa_vault::{Note, Vault};
 use serde_json::{json, Value};
 use std::error::Error;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -95,7 +95,22 @@ enum Cmd {
         #[arg(long)]
         now: Option<u64>,
     },
-    /// Copy tasks, events and notes to a new directory
+    /// Print what a task changed in its Git worktree, as a patch
+    Diff {
+        id: String,
+        /// Include files that Git ignores
+        #[arg(long)]
+        ignored: bool,
+    },
+    /// Delete an ended task's workspace; its records are kept.
+    /// Refuses if that would lose anything, or if it cannot tell.
+    Cleanup {
+        id: String,
+        /// Delete all of that too
+        #[arg(long)]
+        discard: bool,
+    },
+    /// Copy tasks, events, notes and skills to a new directory
     Backup { dest: PathBuf },
     /// Create the state directory from a backup; it must not exist yet
     Restore { source: PathBuf },
@@ -104,9 +119,27 @@ enum Cmd {
         #[arg(long, default_value = "127.0.0.1:7433")]
         listen: SocketAddr,
     },
+    /// Markdown skills that submissions can select
+    #[command(subcommand)]
+    Skill(SkillCmd),
     /// Linked Markdown notes
     #[command(subcommand)]
     Vault(VaultCmd),
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// Install <name>.md
+    Add {
+        file: PathBuf,
+        /// Replace an installed skill of the same name
+        #[arg(long)]
+        replace: bool,
+    },
+    List,
+    Show {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -266,8 +299,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let effects: Vec<Value> = actions.iter().filter_map(|a| a.wire()).collect();
             let denied = actions.len() - effects.len();
             let workspace = engine.workspace(&id);
+            let steps = store.steps(&id)?;
+            let skills: Vec<String> = store.skills(&id)?.into_iter().map(|s| s.name).collect();
+            let worktree = store.worktree(&id)?.map(
+                |w| json!({"repo": w.origin.repo, "base": w.origin.base, "state": w.state.name()}),
+            );
             if cli.json {
-                let v = json!({"task": wire(&t), "effects": effects, "denied": denied, "workspace": workspace});
+                let v = json!({"task": wire(&t), "effects": effects, "denied": denied,
+                               "workspace": workspace, "worktree": worktree, "skills": skills,
+                               "steps": steps});
                 println!("{v}");
                 return Ok(ExitCode::SUCCESS);
             }
@@ -278,6 +318,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             );
             println!("attempt    {}", t.state.attempt);
             println!("workspace  {}", workspace.display());
+            if let Some(w) = &worktree {
+                let text = |k: &str| w[k].as_str().unwrap_or("-");
+                println!(
+                    "worktree   {} of {} at {}",
+                    text("state"),
+                    text("repo"),
+                    text("base")
+                );
+            }
+            if !skills.is_empty() {
+                println!("skills     {}", skills.join(", "));
+            }
             for e in &effects {
                 let text = |k: &str| e[k].as_str().unwrap_or("-").to_string();
                 println!(
@@ -289,6 +341,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
             println!("denied     {denied}");
+            steps.iter().for_each(|s| println!("{}", step_line(s)));
             if t.state.phase.name() == "blocked" && t.state.open.is_some() {
                 println!(
                     "next       check what happened, then: koppa resolve {id} applied|not-applied"
@@ -353,6 +406,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
         }
+        Cmd::Diff { id, ignored } => {
+            let patch = engine.diff(&id, ignored)?;
+            patch.notes.iter().for_each(|n| eprintln!("koppa: {n}"));
+            if patch.bytes.is_empty() && engine.changed(&id)? {
+                eprintln!(
+                    "koppa: Git shows no difference, but files changed in {}",
+                    engine.workspace(&id).display()
+                );
+            }
+            std::io::stdout().write_all(&patch.bytes)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Cleanup { id, discard } => {
+            engine.cleanup(&id, discard)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Skill(cmd) => skill(cmd, &engine),
         Cmd::Backup { dest } => {
             backup::backup(&engine, &dest)?;
             Ok(ExitCode::SUCCESS)
@@ -360,6 +430,54 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Serve { listen } => server::serve(engine, listen).map(|()| ExitCode::SUCCESS),
         Cmd::Vault(_) | Cmd::Restore { .. } => unreachable!("handled above"),
     }
+}
+
+/// Says where each number comes from; an unknown one is never shown as zero.
+fn step_line(s: &Value) -> String {
+    let number = |k: &str| s[k].as_u64().map_or("?".into(), |n| n.to_string());
+    let text = |k: &str| s[k].as_str().unwrap_or("-");
+    let tokens = match text("token_source") {
+        "unavailable" => "tokens unavailable".into(),
+        source => format!(
+            "tokens {} in {} out ({source})",
+            number("input_tokens"),
+            number("output_tokens")
+        ),
+    };
+    let cost = match text("cost_source") {
+        "unavailable" => "cost unavailable".into(),
+        source => format!("cost {} microusd ({source})", number("cost_microusd")),
+    };
+    let mut line = format!(
+        "step       {} attempt {} {} {} ms",
+        number("step"),
+        number("attempt"),
+        text("kind"),
+        number("elapsed_ms")
+    );
+    if text("kind") == "provider" {
+        line += &format!(", {tokens}, {cost}");
+    }
+    if let Some(failure) = s["failure"].as_str() {
+        line += &format!(", failed: {failure}");
+    }
+    line
+}
+
+fn skill(cmd: SkillCmd, engine: &Engine) -> Result<ExitCode> {
+    match cmd {
+        SkillCmd::Add { file, replace } => {
+            let name = file
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|f| f.strip_suffix(".md"))
+                .ok_or("a skill file is named <name>.md")?;
+            engine.add_skill(name, &read_input(&file)?, replace)?;
+        }
+        SkillCmd::List => engine.skills()?.iter().for_each(|n| println!("{n}")),
+        SkillCmd::Show { name } => print!("{}", engine.skill(&name)?.text),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn over_http(command: Cmd, remote: &remote::Remote, as_json: bool) -> Result<ExitCode> {

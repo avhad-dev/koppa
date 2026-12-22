@@ -6,10 +6,12 @@ use rustix::fs::{
     fstat, fsync, mkdirat, openat, renameat, unlinkat, AtFlags, FileType, Mode, OFlags, CWD,
 };
 use rustix::io::Errno;
-use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result, Write};
+use sha2::{Digest, Sha256};
+use std::fs::{File, Metadata, Permissions};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
 use std::os::fd::OwnedFd;
-use std::path::{Component, Path};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -125,6 +127,141 @@ pub fn write(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
     File::from(dir).sync_all()
 }
 
+/// Remove a directory and everything in it, if it exists. Tools often leave
+/// read-only directories behind, which would otherwise stop half-way.
+pub fn remove_tree(root: &Path) -> Result<()> {
+    fn unlock(dir: &Path) -> Result<()> {
+        std::fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            // Not true for symlinks, so this never leaves the tree.
+            if entry.file_type()?.is_dir() {
+                unlock(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    let removed = match std::fs::remove_dir_all(root) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            unlock(root)?;
+            std::fs::remove_dir_all(root)
+        }
+        other => other,
+    };
+    match removed {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn content_hash(path: &Path) -> Result<Vec<u8>> {
+    let mut content = Sha256::new();
+    let mut reader = BufReader::with_capacity(1 << 16, File::open(path)?);
+    loop {
+        let part = reader.fill_buf()?;
+        if part.is_empty() {
+            return Ok(content.finalize().to_vec());
+        }
+        content.update(part);
+        let used = part.len();
+        reader.consume(used);
+    }
+}
+
+/// One hash over every name, mode, link target and content below `root`. Unlike
+/// Git, it leaves nothing out but what `except` picks by its path below `root`.
+pub fn tree_fingerprint(root: &Path, except: impl Fn(&Path, &Metadata) -> bool) -> Result<String> {
+    type Except<'a> = &'a dyn Fn(&Path, &Metadata) -> bool;
+    fn add(root: &Path, dir: &Path, except: Except, hash: &mut Sha256) -> Result<()> {
+        let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let (name, path) = (entry.file_name(), entry.path());
+            let meta = entry.metadata()?; // Of a symlink itself.
+            if except(path.strip_prefix(root).unwrap_or(&path), &meta) {
+                continue;
+            }
+            let mut field = |bytes: &[u8]| {
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            };
+            field(name.as_encoded_bytes());
+            field(&meta.mode().to_le_bytes());
+            if meta.is_symlink() {
+                field(std::fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+            } else if meta.is_file() {
+                field(&content_hash(&path)?);
+            } else if meta.is_dir() {
+                add(root, &path, except, hash)?;
+                hash.update(u64::MAX.to_le_bytes()); // No name is this long.
+            }
+        }
+        Ok(())
+    }
+    let mut hash = Sha256::new();
+    add(root, root, &except, &mut hash)?;
+    Ok(crate::sha256_hex(&hash.finalize()))
+}
+
+/// A name next to `path` that nothing uses yet: `path.what0` and so on.
+pub fn free_name(path: &Path, what: &str) -> PathBuf {
+    let free = |n: u32| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{what}{n}"));
+        let name = PathBuf::from(name);
+        name.symlink_metadata().is_err().then_some(name)
+    };
+    (0..).find_map(free).unwrap_or_default()
+}
+
+/// The names `free_name` has given out that are in use.
+pub fn siblings(path: &Path, what: &str) -> Result<Vec<PathBuf>> {
+    let mut prefix = path.file_name().unwrap_or_default().to_owned();
+    prefix.push(format!(".{what}"));
+    let prefix = prefix.as_encoded_bytes();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(path.parent().unwrap_or(path))? {
+        let entry = entry?;
+        if entry.file_name().as_encoded_bytes().starts_with(prefix) {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Entries Git leaves out without failing.
+pub fn unrecorded(root: &Path) -> Vec<(PathBuf, &'static str)> {
+    let (mut found, mut dirs) = (Vec::new(), vec![root.to_path_buf()]);
+    while let Some(dir) = dirs.pop() {
+        let mut leave_out = |path: &Path, why| {
+            found.push((path.strip_prefix(root).unwrap_or(path).into(), why));
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            leave_out(&dir, "it cannot be read");
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let git = entry.file_name().eq_ignore_ascii_case(".git");
+            if git && !(dir == root && kind.is_file()) {
+                leave_out(
+                    &entry.path(),
+                    "a nested repository, with files Git may not record",
+                );
+            } else if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if !kind.is_file() && !kind.is_symlink() {
+                leave_out(&entry.path(), "not a regular file");
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Content hash used to tell whether a write happened; "absent" if no file.
 pub fn fingerprint(root: &Path, rel: &str, max: u64) -> Result<String> {
     Ok(read(root, rel, max)?.map_or("absent".into(), |b| crate::sha256_hex(&b)))
@@ -170,6 +307,33 @@ mod tests {
         write(&root, "filelink", b"x").unwrap();
         assert_eq!(std::fs::read(outer.path().join("secret")).unwrap(), b"s");
         assert!(!outer.path().join("new").exists());
+    }
+
+    #[test]
+    fn tree_fingerprint_sees_everything_but_the_worktree_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |p: &str| dir.path().join(p);
+        let pointer = |p: &Path, m: &Metadata| p == Path::new(".git") && m.is_file();
+        std::fs::create_dir_all(at("a/.git")).unwrap();
+        let mut last = tree_fingerprint(dir.path(), pointer).unwrap();
+        std::fs::write(at(".git"), "gitdir: x").unwrap();
+        assert_eq!(tree_fingerprint(dir.path(), pointer).unwrap(), last);
+        let steps: [&dyn Fn() -> Result<()>; 8] = [
+            &|| std::fs::write(at("a/.git/f"), "x"),
+            &|| std::fs::write(at("a/.git/f"), "y"),
+            &|| std::fs::set_permissions(at("a/.git/f"), Permissions::from_mode(0o750)),
+            &|| symlink("one", at("link")),
+            &|| std::fs::write(at("a/.git/.git"), "x"),
+            &|| std::fs::remove_file(at("link")).and_then(|()| symlink("two", at("link"))),
+            &|| std::fs::create_dir(at("empty")),
+            &|| std::fs::rename(at("empty"), at("a/empty")),
+        ];
+        for (i, step) in steps.iter().enumerate() {
+            step().unwrap();
+            let now = tree_fingerprint(dir.path(), pointer).unwrap();
+            assert_ne!(now, last, "step {i}");
+            last = now;
+        }
     }
 
     #[test]

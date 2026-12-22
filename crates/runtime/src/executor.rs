@@ -1,7 +1,7 @@
 //! The standard tool executor: confined files and sandboxed commands.
-use crate::fsops;
 use crate::sandbox::Sandbox;
 use crate::sha256_hex;
+use crate::{fsops, git};
 use koppa_domain::Finding;
 use koppa_harness::{Execution, Grant, Refusal, Scope, ToolExecutor, ToolRequest, MAX_FILE_BYTES};
 use serde_json::{json, Value};
@@ -15,14 +15,20 @@ fn failed(error: impl std::fmt::Display) -> Value {
 }
 
 impl ToolExecutor for LocalTools {
-    fn ready(&self, request: &ToolRequest) -> Result<(), Refusal> {
+    fn ready(&self, request: &ToolRequest, scope: Scope<'_>) -> Result<(), Refusal> {
         match request {
             ToolRequest::ReadFile { path } | ToolRequest::WriteFile { path, .. } => {
-                fsops::components(path)
-                    .map(drop)
-                    .map_err(|e| Refusal::Denied(e.to_string()))
+                let parts = fsops::components(path).map_err(|e| Refusal::Denied(e.to_string()))?;
+                // Git run by the owner in the worktree would follow this pointer.
+                if scope.repository.is_some() && parts.first().is_some_and(|p| *p == ".git") {
+                    return Err(Refusal::Denied(".git belongs to the owner".into()));
+                }
+                Ok(())
             }
-            ToolRequest::RunCommand { .. } => self
+            ToolRequest::GitDiff if scope.repository.is_none() => Err(Refusal::Denied(
+                "the workspace is not a Git worktree".into(),
+            )),
+            ToolRequest::RunCommand { .. } | ToolRequest::GitDiff => self
                 .sandbox
                 .probe()
                 .map_err(|e| Refusal::Unavailable(e.to_string())),
@@ -36,7 +42,7 @@ impl ToolExecutor for LocalTools {
                     .map(Some)
                     .map_err(|e| Refusal::Denied(e.to_string()))
             }
-            ToolRequest::ReadFile { .. } | ToolRequest::RunCommand { .. } => Ok(None),
+            _ => Ok(None),
         }
     }
 
@@ -71,6 +77,22 @@ impl ToolExecutor for LocalTools {
                     Err(e) => Execution::Unknown(failed(e)),
                 }
             }
+            ToolRequest::GitDiff => Execution::Known(match scope.repository {
+                None => failed("the workspace is not a Git worktree"),
+                Some(r) => match git::diff(
+                    &self.sandbox,
+                    r,
+                    workspace,
+                    false,
+                    scope.limits.output_bytes,
+                ) {
+                    Ok(patch) => {
+                        json!({"ok": true, "truncated": patch.truncated, "notes": patch.notes,
+                               "diff": String::from_utf8_lossy(&patch.bytes)})
+                    }
+                    Err(e) => failed(e),
+                },
+            }),
             ToolRequest::RunCommand { argv } => {
                 match self
                     .sandbox
@@ -142,6 +164,7 @@ mod tests {
             };
             let scope = Scope {
                 workspace: ws.path(),
+                repository: None,
                 limits: &Limits::default(),
             };
             tools.execute(grant, &request, scope, &|| false)

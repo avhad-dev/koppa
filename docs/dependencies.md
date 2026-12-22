@@ -8,6 +8,7 @@ Every external crate the workspace names directly, and why. Gate 1 fails if this
 | `clap` | app | Command-line parsing and help. |
 | `close_fds` | runtime | Marks inherited descriptors close-on-exec before a sandboxed command starts. The standard library cannot do this safely. |
 | `futures-util` | app | Turns the event cursor into the stream type axum needs. Already a dependency of axum. |
+| `landlock` | runtime (Linux) | The second sandbox layer. Safe Rust over the Landlock system calls, without a C library. |
 | `proptest` | domain (tests) | Generated command traces for gate 5. |
 | `reqwest` | app | HTTPS client for `koppa --server`, trusting only a given certificate authority. Uses rustls. |
 | `rusqlite` | runtime, vault | Authoritative state and the derived vault index. Links the SQLite from the Nix shell. |

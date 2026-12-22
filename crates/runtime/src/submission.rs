@@ -1,9 +1,9 @@
 //! Validated task submissions (`contracts/submission.schema.json`).
 use crate::{fsops, sha256_hex};
-use koppa_harness::{Limits, MAX_FILE_BYTES};
+use koppa_harness::{Limits, Skill, MAX_FILE_BYTES};
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -13,6 +13,15 @@ pub struct Submission {
     pub objective: String,
     pub acceptance: Vec<String>,
     pub provider: ProviderSpec,
+    /// Work in a new worktree of this repository instead of an empty directory.
+    #[serde(default)]
+    pub repo: Option<PathBuf>,
+    /// Names of installed skills the provider should see.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    /// Only used to estimate cost when the provider does not report it.
+    #[serde(default)]
+    pub pricing: Option<Pricing>,
     #[serde(default)]
     pub limits: TaskLimits,
 }
@@ -22,8 +31,18 @@ pub struct Submission {
 pub enum ProviderSpec {
     /// In-process, deterministic.
     Script { steps: Vec<Value> },
+    /// In-process, deterministic: follows the `koppa-steps` of a selected skill.
+    Skill {},
     /// A sandboxed program: context JSON on stdin, one proposal on stdout.
     Process { argv: Vec<String> },
+}
+
+/// Microdollars per million tokens.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pricing {
+    pub input: u32,
+    pub output: u32,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -85,6 +104,12 @@ impl Submission {
         }
         if matches!(&s.provider, ProviderSpec::Process { argv } if argv.is_empty()) {
             return Err("provider argv is empty".into());
+        }
+        if s.skills.len() > 20 || !s.skills.iter().all(|n| Skill::valid_name(n)) {
+            return Err("skills must be at most 20 valid skill names".into());
+        }
+        if s.repo.as_ref().is_some_and(|r| !r.is_absolute()) {
+            return Err("repo must be an absolute path".into());
         }
         if !within(l.max_steps as u64, 1000)
             || !within(l.command_seconds, 3600)
@@ -175,6 +200,9 @@ mod tests {
             ("limits", json!({"max_steps": 0})),
             ("limits", json!({"sandbox": false})),
             ("trusted", json!(true)),
+            ("repo", json!("relative/path")),
+            ("skills", json!(["../escape"])),
+            ("pricing", json!({"input": 1})),
         ] {
             let mut s = good.clone();
             s[k] = v;

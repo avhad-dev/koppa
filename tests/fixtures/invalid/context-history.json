@@ -1,1 +1,12 @@
-{"version":1,"objective":"o","acceptance":[],"tools":[],"history":[{"call":{}}]}
+{
+  "version": 1,
+  "objective": "o",
+  "acceptance": [],
+  "tools": [],
+  "history": [
+    {
+      "call": {}
+    }
+  ],
+  "skills": []
+}

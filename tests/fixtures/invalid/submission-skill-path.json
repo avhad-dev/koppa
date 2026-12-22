@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "objective": "x",
+  "acceptance": [
+    "file:a:equals:b"
+  ],
+  "provider": {
+    "kind": "skill"
+  },
+  "skills": [
+    "../x"
+  ]
+}

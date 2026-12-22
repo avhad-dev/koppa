@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "task_id": "t-1",
+  "step": 1,
+  "attempt": 1,
+  "kind": "provider",
+  "effect": null,
+  "elapsed_ms": 12,
+  "failure": null,
+  "input_tokens": 120,
+  "output_tokens": 0,
+  "token_source": "guess",
+  "cost_microusd": null,
+  "cost_source": "unavailable"
+}

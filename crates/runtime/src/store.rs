@@ -1,17 +1,19 @@
 //! Authoritative SQLite state. Every change is one transaction that loads the
 //! task, asks the kernel, and writes state, event and effect intent together.
+use crate::git::{Checkout, Origin};
 use crate::sha256_hex;
 use koppa_domain::{decide, Class, Command, Decision, Finding, Phase, Rejection, Task};
+use koppa_harness::{Repository, Skill, Usage};
 use rusqlite::{
     params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior,
 };
 use serde_json::{json, Value};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 1;
-const SCHEMA: &str = "
+const SCHEMA_VERSION: i64 = 2;
+const V1: &str = "
 CREATE TABLE tasks(
   id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL,
   submission TEXT NOT NULL, resource TEXT NOT NULL, created_ms INTEGER NOT NULL,
@@ -28,6 +30,21 @@ CREATE TABLE actions(
   preimage TEXT, observation TEXT, PRIMARY KEY(task_id, idx)) STRICT;
 CREATE UNIQUE INDEX effects_once ON actions(task_id, effect) WHERE effect IS NOT NULL;
 CREATE TABLE leases(resource TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id)) STRICT;
+";
+
+/// Skills as they were at submission, task worktrees and local telemetry.
+const V2: &str = "
+CREATE TABLE skills(
+  task_id TEXT NOT NULL REFERENCES tasks(id), idx INTEGER NOT NULL, name TEXT NOT NULL,
+  sha256 TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(task_id, idx)) STRICT;
+CREATE TABLE worktrees(
+  task_id TEXT PRIMARY KEY REFERENCES tasks(id), repo TEXT NOT NULL, base TEXT NOT NULL,
+  git_dir TEXT, common_dir TEXT, files TEXT, records TEXT, state TEXT NOT NULL) STRICT;
+CREATE TABLE steps(
+  task_id TEXT NOT NULL REFERENCES tasks(id), step INTEGER NOT NULL, attempt INTEGER NOT NULL,
+  kind TEXT NOT NULL, effect INTEGER, elapsed_ms INTEGER NOT NULL, failure TEXT,
+  input_tokens INTEGER, output_tokens INTEGER, token_source TEXT NOT NULL,
+  cost_microusd INTEGER, cost_source TEXT NOT NULL, PRIMARY KEY(task_id, step)) STRICT;
 ";
 
 #[derive(Debug)]
@@ -80,6 +97,72 @@ pub enum Note<'a> {
         reason: &'static str,
     },
     Reason(&'static str),
+}
+
+/// What a task gets besides its submission, fixed when it is created.
+#[derive(Clone, Debug, Default)]
+pub struct Attached {
+    pub skills: Vec<Skill>,
+    pub origin: Option<Origin>,
+}
+
+/// A task's Git worktree. Its path is the task's workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Worktree {
+    pub origin: Origin,
+    pub state: WorktreeState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeState {
+    /// Recorded, but nothing has worked in it: it may be created again.
+    Planned,
+    /// Holds the task's work: never created again.
+    Ready(Checkout),
+    Removed,
+}
+
+impl WorktreeState {
+    pub fn name(&self) -> &'static str {
+        match self {
+            WorktreeState::Planned => "planned",
+            WorktreeState::Ready(_) => "ready",
+            WorktreeState::Removed => "removed",
+        }
+    }
+}
+
+/// Where a number comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    Reported,
+    Estimated,
+    #[default]
+    Unavailable,
+}
+
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Source::Reported => "reported",
+            Source::Estimated => "estimated",
+            Source::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Telemetry of one provider call, tool run or verification. Categories and
+/// numbers only; it stays in this database.
+#[derive(Clone, Debug, Default)]
+pub struct Step {
+    pub attempt: u64,
+    pub kind: &'static str,
+    pub effect: Option<u64>,
+    pub elapsed: Duration,
+    pub failure: Option<&'static str>,
+    pub usage: Usage,
+    pub token_source: Source,
+    pub cost_source: Source,
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +279,34 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Result<TaskRow>> {
     }))
 }
 
+/// serde_json maps are sorted, so equal payloads hash equally.
+fn payload_hash(submission: &Value, resource: Option<&str>, criteria: u64) -> String {
+    sha256_hex(
+        json!([submission, resource, criteria])
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+fn existing(conn: &Connection, key: &str, hash: &str) -> Result<Option<String>> {
+    let found: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, payload_hash FROM tasks WHERE key = ?1",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match found {
+        Some((_, old)) if old != hash => Err(StoreError::KeyConflict),
+        found => Ok(found.map(|(id, _)| id)),
+    }
+}
+
+fn text(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| StoreError::Corrupt("path is not UTF-8".into()))
+}
+
 fn load(conn: &Connection, id: &str) -> Result<TaskRow> {
     let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1");
     conn.prepare_cached(&sql)?
@@ -221,12 +332,15 @@ impl Store {
         }
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        let version = |c: &Connection| c.pragma_query_value(None, "user_version", |r| r.get(0));
+        // Every reader opens the database, so that must not need the write lock.
+        if version(&conn)? == SCHEMA_VERSION {
+            return Ok(Store { conn });
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
-            0 => {
-                tx.execute_batch(SCHEMA)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
+        match version(&tx)? {
+            0 => tx.execute_batch(&[V1, V2].concat())?,
+            1 => tx.execute_batch(V2)?,
             SCHEMA_VERSION => {}
             v => {
                 return Err(StoreError::Corrupt(format!(
@@ -234,6 +348,7 @@ impl Store {
                 )))
             }
         }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Store { conn })
     }
@@ -245,28 +360,15 @@ impl Store {
         submission: &Value,
         resource: Option<&str>,
         criteria: u64,
+        attached: &Attached,
     ) -> Result<(String, bool)> {
-        // serde_json maps are sorted, so equal payloads hash equally.
-        let text = submission.to_string();
-        let identity = json!([submission, resource, criteria]).to_string();
-        let hash = sha256_hex(identity.as_bytes());
+        let hash = payload_hash(submission, resource, criteria);
         let id = format!("t-{}", &sha256_hex(key.as_bytes())[..16]);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT id, payload_hash FROM tasks WHERE key = ?1",
-                [key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((id, old)) = existing {
-            return if old == hash {
-                Ok((id, false))
-            } else {
-                Err(StoreError::KeyConflict)
-            };
+        if let Some(id) = existing(&tx, key, &hash)? {
+            return Ok((id, false));
         }
         let t = Task::new(criteria);
         tx.execute(
@@ -275,7 +377,7 @@ impl Store {
                 id,
                 key,
                 hash,
-                text,
+                submission.to_string(),
                 resource.unwrap_or(&id),
                 now_ms(),
                 t.phase.name(),
@@ -288,8 +390,171 @@ impl Store {
             "INSERT INTO events(task_id, kind, phase, attempt, at_ms) VALUES(?1,'submit',?2,0,?3)",
             params![id, t.phase.name(), now_ms()],
         )?;
+        for (i, skill) in attached.skills.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO skills VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    id,
+                    i as i64,
+                    skill.name,
+                    sha256_hex(skill.text.as_bytes()),
+                    skill.text
+                ],
+            )?;
+        }
+        if let Some(origin) = &attached.origin {
+            tx.execute(
+                "INSERT INTO worktrees VALUES(?1,?2,?3,NULL,NULL,NULL,NULL,'planned')",
+                params![id, text(&origin.repo)?, origin.base],
+            )?;
+        }
         tx.commit()?;
         Ok((id, true))
+    }
+
+    /// The task this key already created, if any.
+    pub fn find(
+        &self,
+        key: &str,
+        submission: &Value,
+        resource: Option<&str>,
+        criteria: u64,
+    ) -> Result<Option<String>> {
+        existing(
+            &self.conn,
+            key,
+            &payload_hash(submission, resource, criteria),
+        )
+    }
+
+    /// The task's skills, checked against the digest taken at submission.
+    pub fn skills(&self, id: &str) -> Result<Vec<Skill>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT name, sha256, text FROM skills WHERE task_id = ?1 ORDER BY idx")?;
+        let rows = q.query_map([id], |r| {
+            let skill = Skill {
+                name: r.get(0)?,
+                text: r.get(2)?,
+            };
+            Ok((skill, r.get::<_, String>(1)?))
+        })?;
+        rows.map(|r| {
+            let (skill, digest) = r?;
+            if sha256_hex(skill.text.as_bytes()) != digest {
+                return Err(StoreError::Corrupt(format!("skill {}", skill.name)));
+            }
+            Ok(skill)
+        })
+        .collect()
+    }
+
+    pub fn worktree(&self, id: &str) -> Result<Option<Worktree>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT repo, base, git_dir, common_dir, state, files, records FROM worktrees WHERE task_id = ?1",
+                [id],
+                |r| {
+                    let path = |i| r.get::<_, Option<String>>(i).map(|p| p.map(PathBuf::from));
+                    let origin = Origin {
+                        repo: r.get::<_, String>(0)?.into(),
+                        base: r.get(1)?,
+                    };
+                    let seen: (Option<String>, Option<String>) = (r.get(5)?, r.get(6)?);
+                    Ok((
+                        origin,
+                        path(2)?,
+                        path(3)?,
+                        r.get::<_, String>(4)?,
+                        seen.0.zip(seen.1),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((origin, git_dir, common_dir, state, seen)) = row else {
+            return Ok(None);
+        };
+        let state = match (state.as_str(), git_dir, common_dir, seen) {
+            ("planned", ..) => WorktreeState::Planned,
+            ("removed", ..) => WorktreeState::Removed,
+            ("ready", Some(git_dir), Some(common_dir), Some((files, records))) => {
+                let base = origin.base.clone();
+                let repository = Repository {
+                    git_dir,
+                    common_dir,
+                    base,
+                };
+                WorktreeState::Ready(Checkout {
+                    repository,
+                    files,
+                    records,
+                })
+            }
+            _ => return Err(StoreError::Corrupt(format!("worktree of task {id}"))),
+        };
+        Ok(Some(Worktree { origin, state }))
+    }
+
+    pub fn set_worktree(&self, id: &str, state: &WorktreeState) -> Result<()> {
+        let (git, common, files, records) = match state {
+            WorktreeState::Ready(c) => (
+                Some(text(&c.repository.git_dir)?),
+                Some(text(&c.repository.common_dir)?),
+                Some(&c.files),
+                Some(&c.records),
+            ),
+            _ => (None, None, None, None),
+        };
+        self.conn.execute(
+            "UPDATE worktrees SET state=?2, git_dir=?3, common_dir=?4, files=?5, records=?6 WHERE task_id=?1",
+            params![id, state.name(), git, common, files, records],
+        )?;
+        Ok(())
+    }
+
+    /// Best effort by design: a crash can lose the last step, never a task.
+    pub fn record_step(&self, id: &str, s: &Step) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT INTO steps VALUES(?1, (SELECT count(*) + 1 FROM steps WHERE task_id = ?1), \
+                 ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?
+            .execute(params![
+                id,
+                s.attempt,
+                s.kind,
+                s.effect,
+                s.elapsed.as_millis() as i64,
+                s.failure,
+                s.usage.input_tokens,
+                s.usage.output_tokens,
+                s.token_source.name(),
+                s.usage.cost_microusd,
+                s.cost_source.name()
+            ])?;
+        Ok(())
+    }
+
+    /// `contracts/step.schema.json`, oldest first.
+    pub fn steps(&self, id: &str) -> Result<Vec<Value>> {
+        let mut q = self.conn.prepare(
+            "SELECT step, attempt, kind, effect, elapsed_ms, failure, input_tokens, \
+             output_tokens, token_source, cost_microusd, cost_source FROM steps \
+             WHERE task_id = ?1 ORDER BY step",
+        )?;
+        let rows = q.query_map([id], |r| {
+            let number = |i| r.get::<_, Option<u64>>(i);
+            let string = |i| r.get::<_, Option<String>>(i);
+            Ok(
+                json!({"version": 1, "task_id": id, "step": number(0)?, "attempt": number(1)?,
+                      "kind": string(2)?, "effect": number(3)?, "elapsed_ms": number(4)?,
+                      "failure": string(5)?, "input_tokens": number(6)?,
+                      "output_tokens": number(7)?, "token_source": string(8)?,
+                      "cost_microusd": number(9)?, "cost_source": string(10)?}),
+            )
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The only way task state changes.
@@ -321,6 +586,7 @@ impl Store {
 
         let reason = match note {
             Note::Reason(r) | Note::Unknown { reason: r, .. } => Some(r),
+            _ if after.phase == Phase::Blocked && after.open.is_some() => Some("effect_unknown"),
             _ => None,
         };
         tx.prepare_cached(
@@ -516,10 +782,11 @@ impl Store {
         let check: String = conn.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let orphans: bool = conn.prepare("PRAGMA foreign_key_check")?.exists([])?;
+        // Older backups are migrated when they are opened.
         let problem = if check != "ok" {
             check
-        } else if version != SCHEMA_VERSION {
-            format!("schema version {version} instead of {SCHEMA_VERSION}")
+        } else if !(1..=SCHEMA_VERSION).contains(&version) {
+            format!("schema version {version} instead of 1 to {SCHEMA_VERSION}")
         } else if orphans {
             "rows without their task".into()
         } else {
@@ -532,6 +799,21 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_and_reading_do_not_wait_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sqlite");
+        let mut writer = Store::open(&path).unwrap();
+        let tx = writer
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate);
+        let start = Instant::now();
+        let reader = Store::open(&path).unwrap();
+        assert!(matches!(reader.task("t-1"), Err(StoreError::NotFound)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(tx);
+    }
 
     #[test]
     fn integrity_durability_settings_are_in_force() {

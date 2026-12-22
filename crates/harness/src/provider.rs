@@ -1,3 +1,4 @@
+use crate::Skill;
 use serde_json::{json, Value};
 
 /// A past call as the provider sees it.
@@ -12,6 +13,8 @@ pub struct Exchange {
 pub struct Context {
     pub objective: String,
     pub acceptance: Vec<String>,
+    /// Selected by the owner. Advice, not permission.
+    pub skills: Vec<Skill>,
     pub history: Vec<Exchange>,
 }
 
@@ -23,7 +26,12 @@ impl Context {
             .iter()
             .map(|e| json!({"call": e.call, "observation": e.observation}))
             .collect();
-        json!({"version": 1, "objective": self.objective, "acceptance": self.acceptance,
+        let skills: Vec<_> = self
+            .skills
+            .iter()
+            .map(|s| json!({"name": s.name, "text": s.text}))
+            .collect();
+        json!({"version": 1, "objective": self.objective, "acceptance": self.acceptance, "skills": skills,
                "tools": crate::TOOLS, "history": history})
     }
 }
@@ -35,9 +43,21 @@ pub enum Proposal {
     Finish,
 }
 
+/// Consumption the provider reports. Absent values are unknown, not zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// Millionths of a US dollar.
+    pub cost_microusd: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reply {
     pub proposal: Proposal,
+    pub usage: Usage,
+    /// Length of the reply, for estimates when `usage` is absent.
+    pub bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,7 +105,7 @@ pub fn parse_reply(v: &Value) -> Result<Reply, ProviderError> {
         return bad("unsupported version");
     }
     if o.keys()
-        .any(|k| !matches!(k.as_str(), "version" | "call" | "finish"))
+        .any(|k| !matches!(k.as_str(), "version" | "call" | "finish" | "usage"))
     {
         return bad("unknown field");
     }
@@ -94,7 +114,31 @@ pub fn parse_reply(v: &Value) -> Result<Reply, ProviderError> {
         (None, Some(done)) if done.is_string() => Proposal::Finish,
         _ => return bad("expected exactly one of `call` and `finish`"),
     };
-    Ok(Reply { proposal })
+    let usage = match o.get("usage") {
+        None => Usage::default(),
+        Some(u) => parse_usage(u).ok_or(ProviderError::Malformed("invalid usage".into()))?,
+    };
+    let bytes = v.to_string().len();
+    Ok(Reply {
+        proposal,
+        usage,
+        bytes,
+    })
+}
+
+fn parse_usage(v: &Value) -> Option<Usage> {
+    let mut usage = Usage::default();
+    for (k, n) in v.as_object()? {
+        // Stored as SQLite integers.
+        let n = n.as_u64().filter(|n| i64::try_from(*n).is_ok())?;
+        match k.as_str() {
+            "input_tokens" => usage.input_tokens = Some(n),
+            "output_tokens" => usage.output_tokens = Some(n),
+            "cost_microusd" => usage.cost_microusd = Some(n),
+            _ => return None,
+        }
+    }
+    Some(usage)
 }
 
 /// Deterministic in-process provider: step N of the script answers history N.
@@ -108,6 +152,24 @@ impl Provider for ScriptProvider {
             Some(step) => parse_reply(step),
             None => Err(ProviderError::Malformed("script is exhausted".into())),
         }
+    }
+}
+
+/// Deterministic in-process provider that follows the `koppa-steps` block of
+/// the first selected skill that has one.
+pub struct SkillProvider;
+
+impl Provider for SkillProvider {
+    fn propose(
+        &mut self,
+        context: &Context,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Reply, ProviderError> {
+        let steps = context.skills.iter().find_map(Skill::steps);
+        let steps = steps.ok_or(ProviderError::Malformed(
+            "no selected skill has steps".into(),
+        ))?;
+        ScriptProvider { steps }.propose(context, cancelled)
     }
 }
 
@@ -127,6 +189,9 @@ mod tests {
             json!({"version": 1, "call": {}, "finish": ""}),
             json!({"version": 1, "call": "rm"}),
             json!({"version": 1, "finish": "ok", "accepted": true}),
+            json!({"version": 1, "finish": "ok", "usage": {"input_tokens": -1}}),
+            json!({"version": 1, "finish": "ok", "usage": {"tokens": 1}}),
+            json!({"version": 1, "finish": "ok", "usage": {"cost_microusd": u64::MAX}}),
         ] {
             assert!(parse_reply(&bad).is_err(), "{bad}");
         }

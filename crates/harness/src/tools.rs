@@ -1,9 +1,9 @@
 use koppa_domain::{Class, Decision, Finding, Intent};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const TOOLS: [&str; 3] = ["read_file", "write_file", "run_command"];
+pub const TOOLS: [&str; 4] = ["read_file", "write_file", "run_command", "git_diff"];
 pub const MAX_FILE_BYTES: u64 = 1 << 20;
 
 /// Bounds on everything a task starts.
@@ -34,10 +34,21 @@ impl Default for Limits {
     }
 }
 
+/// Where Git keeps a task worktree's metadata, as recorded when it was created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+    /// Commit the task started from.
+    pub base: String,
+}
+
 /// Where an effect may act, and how much it may use.
 #[derive(Clone, Copy, Debug)]
 pub struct Scope<'a> {
     pub workspace: &'a Path,
+    /// Set when the workspace is a Git worktree.
+    pub repository: Option<&'a Repository>,
     pub limits: &'a Limits,
 }
 
@@ -53,9 +64,18 @@ pub enum Refusal {
 /// A validated tool call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolRequest {
-    ReadFile { path: String },
-    WriteFile { path: String, content: String },
-    RunCommand { argv: Vec<String> },
+    ReadFile {
+        path: String,
+    },
+    WriteFile {
+        path: String,
+        content: String,
+    },
+    RunCommand {
+        argv: Vec<String>,
+    },
+    /// Everything changed since the task started.
+    GitDiff,
 }
 
 impl ToolRequest {
@@ -95,6 +115,7 @@ impl ToolRequest {
                     _ => return Err("`argv` must be a non-empty array of strings".into()),
                 }
             }
+            "git_diff" => (ToolRequest::GitDiff, &[]),
             _ => return Err("unknown tool".into()),
         };
         if let Some(k) = o
@@ -113,7 +134,7 @@ impl ToolRequest {
     /// Decided here, never taken from the provider.
     pub fn class(&self) -> Class {
         match self {
-            ToolRequest::ReadFile { .. } => Class::Read,
+            ToolRequest::ReadFile { .. } | ToolRequest::GitDiff => Class::Read,
             ToolRequest::WriteFile { .. } => Class::Reconcilable,
             // Nobody can tell from outside how far a command got.
             ToolRequest::RunCommand { .. } => Class::Uncertain,
@@ -158,7 +179,7 @@ pub enum Execution {
 /// see only granted, validated requests and cannot change policy.
 pub trait ToolExecutor {
     /// Refuse before anything is journaled, for example without a sandbox.
-    fn ready(&self, request: &ToolRequest) -> Result<(), Refusal>;
+    fn ready(&self, request: &ToolRequest, scope: Scope<'_>) -> Result<(), Refusal>;
     /// State recorded with the intent, for later reconciliation.
     fn preimage(&self, request: &ToolRequest, scope: Scope<'_>) -> Result<Option<String>, Refusal>;
     fn execute(

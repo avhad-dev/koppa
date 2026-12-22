@@ -7,6 +7,7 @@ pub mod confine;
 pub mod engine;
 pub mod executor;
 pub mod fsops;
+pub mod git;
 pub mod process;
 pub mod sandbox;
 mod seccomp;

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "finish": "done",
+  "usage": {
+    "input_tokens": 120,
+    "cost_microusd": 3
+  }
+}

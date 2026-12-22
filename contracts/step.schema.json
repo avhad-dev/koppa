@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Step",
+  "description": "Local telemetry of one step. Null means unavailable, which is not zero.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "task_id",
+    "step",
+    "attempt",
+    "kind",
+    "effect",
+    "elapsed_ms",
+    "failure",
+    "input_tokens",
+    "output_tokens",
+    "token_source",
+    "cost_microusd",
+    "cost_source"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "task_id": {
+      "type": "string"
+    },
+    "step": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "kind": {
+      "enum": [
+        "provider",
+        "tool",
+        "verify"
+      ]
+    },
+    "effect": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1
+    },
+    "elapsed_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failure": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z_]+$"
+    },
+    "input_tokens": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "output_tokens": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "token_source": {
+      "enum": [
+        "reported",
+        "estimated",
+        "unavailable"
+      ]
+    },
+    "cost_microusd": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "cost_source": {
+      "enum": [
+        "reported",
+        "estimated",
+        "unavailable"
+      ]
+    }
+  }
+}

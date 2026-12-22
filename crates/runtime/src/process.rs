@@ -2,7 +2,7 @@
 //!
 //! The program gets the context as JSON on stdin and prints one proposal. It
 //! sees neither the workspace nor the network, so it can only propose.
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Mounts, Sandbox};
 use koppa_harness::{parse_reply, Context, Limits, Provider, ProviderError, Reply};
 use std::path::PathBuf;
 
@@ -23,19 +23,17 @@ impl Provider for ProcessProvider {
         let mut program = Vec::new();
         // An absolute program path is made visible, read-only, at a fixed place.
         if let Some(first) = argv.first_mut().filter(|a| a.starts_with('/')) {
-            program.push((PathBuf::from(&*first), "/provider".to_string()));
+            program.push((PathBuf::from(&*first), Some("/provider")));
             *first = "/provider".into();
         }
+        let mounts = Mounts {
+            read_only: &program,
+            ..Mounts::default()
+        };
+        let stdin = context.wire().to_string().into_bytes();
         let out = self
             .sandbox
-            .run_with(
-                &argv,
-                None,
-                &program,
-                context.wire().to_string().into_bytes(),
-                &self.limits,
-                cancelled,
-            )
+            .run_with(&argv, mounts, stdin, &self.limits, cancelled)
             .map_err(|e| unavailable(e.to_string()))?;
         if out.code != Some(0) || out.truncated {
             return Err(unavailable(format!(

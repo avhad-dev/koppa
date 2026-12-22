@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end smoke of the real binary: submit, interrupt, resume, inspect, run a
-# sandboxed command, schedule, serve over HTTPS, back up and restore. Deterministic providers, no network beyond loopback.
+# sandboxed command, follow a skill in a Git worktree, schedule, serve over HTTPS, back up and restore. Deterministic providers, no network beyond loopback.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -53,13 +53,45 @@ if [[ $(uname -s) == Linux ]]; then
   "$koppa" resolve "$command" applied >/dev/null || fail 'resolve'
 fi
 
-# 4. A schedule fires once per period.
+# 4. A skill on a Git repository, interrupted and resumed: the result is in the
+#    task's worktree, the checkout is untouched and telemetry shows each step.
+worktree=skipped
+if [[ $(uname -s) == Linux ]]; then
+  project=$tmp/project
+  mkdir "$project"
+  git -C "$project" init -q
+  echo 'hello from the world' >"$project/GREETING"
+  git -C "$project" add GREETING
+  git -C "$project" -c user.name=smoke -c user.email=smoke@example.invalid commit -qm base
+  echo 'uncommitted' >"$project/GREETING"
+  "$koppa" skill add tests/skills/release-note.md
+  jq --arg repo "$(realpath "$project")" '.repo = $repo' tests/fixtures/valid/submission-skill.json >"$tmp/skill.json"
+  rm "$tmp/parked"
+  KOPPA_PARK_AT=after_effect KOPPA_PARK_FILE=$tmp/parked "$koppa" submit "$tmp/skill.json" --key skill >/dev/null &
+  worker=$!
+  for _ in {1..500}; do [[ ! -e $tmp/parked ]] || break; sleep 0.01; done
+  kill -9 "$worker"
+  wait "$worker" 2>/dev/null || true
+  worktree=$("$koppa" --json list | jq -er 'select(.phase == "running").id')
+  "$koppa" resume "$worktree" >/dev/null || fail 'resume in a worktree'
+  view=$("$koppa" --json inspect "$worktree")
+  [[ $(cat "$(field .workspace "$view")/NOTE") == 'hello from the worktree' ]] || fail 'worktree artifact'
+  "$koppa" diff "$worktree" | grep -q '^+hello from the worktree$' || fail 'diff'
+  [[ $(git -C "$project" status --porcelain) == ' M GREETING' ]] || fail 'the primary checkout changed'
+  field '[.steps[] | select(.kind == "provider" and .token_source == "estimated" and .cost_microusd > 0)] | length > 0' \
+    "$view" >/dev/null || fail 'telemetry'
+  "$koppa" cleanup "$worktree" 2>/dev/null && fail 'cleanup lost work silently'
+  "$koppa" cleanup "$worktree" --discard
+  [[ $(git -C "$project" worktree list | wc -l) == 1 ]] || fail 'cleanup'
+fi
+
+# 5. A schedule fires once per period.
 "$koppa" schedule nightly "$submission" --every 3600 --now 0 >/dev/null
 "$koppa" schedule nightly "$submission" --every 3600 --now 60 >/dev/null
-expected=$([[ $(uname -s) == Linux ]] && echo 4 || echo 3)
+expected=$([[ $(uname -s) == Linux ]] && echo 5 || echo 3)
 [[ $("$koppa" list | wc -l) == "$expected" ]] || fail 'schedule'
 
-# 5. The API, over HTTPS with a throwaway authority, refuses strangers.
+# 6. The API, over HTTPS with a throwaway authority, refuses strangers.
 "$koppa" serve --listen 127.0.0.1:0 >"$tmp/address" &
 pids+=($!)
 for _ in {1..500}; do [[ ! -s $tmp/address ]] || break; sleep 0.01; done
@@ -75,14 +107,14 @@ for _ in {1..100}; do "${remote[@]}" --ca "$ca" list >"$tmp/list" 2>/dev/null &&
 [[ $(jq -r .phase "$tmp/list" | sort -u) == succeeded ]] || fail 'https'
 "${remote[@]}" list 2>/dev/null && fail 'accepted an unknown certificate authority'
 
-# 6. A backup restores to the same tasks.
+# 7. A backup restores to the same tasks.
 "$koppa" backup "$tmp/backup"
 "$koppa" --state "$tmp/restored" restore "$tmp/backup"
 cmp <("$koppa" --json list) <("$koppa" --state "$tmp/restored" --json list) || fail 'restore'
 
-# 7. Vault notes are linked and searchable.
+# 8. Vault notes are linked and searchable.
 echo 'smoke body' | "$koppa" vault create first --title First
 echo 'second body' | "$koppa" vault create second --title Second --link first
 [[ $(field '.backlinks[0]' "$("$koppa" --json vault read first)") == second ]] || fail 'vault link'
 [[ $("$koppa" vault search smoke) == 'first  First' ]] || fail 'vault search'
-echo "smoke: $id succeeded, $crashed recovered, command, schedule, HTTPS, backup and vault work"
+echo "smoke: $id succeeded, $crashed recovered, command, worktree $worktree, schedule, HTTPS, backup and vault work"

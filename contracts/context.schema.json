@@ -4,19 +4,68 @@
   "description": "What an external provider reads from stdin for each proposal.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "objective", "acceptance", "tools", "history"],
+  "required": [
+    "version",
+    "objective",
+    "acceptance",
+    "skills",
+    "tools",
+    "history"
+  ],
   "properties": {
-    "version": { "const": 1 },
-    "objective": { "type": "string" },
-    "acceptance": { "type": "array", "items": { "type": "string" } },
-    "tools": { "type": "array", "items": { "type": "string" } },
+    "version": {
+      "const": 1
+    },
+    "objective": {
+      "type": "string"
+    },
+    "acceptance": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "skills": {
+      "description": "Selected by the owner. Advice, not permission.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "text"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "history": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["call", "observation"],
-        "properties": { "call": { "type": "object" }, "observation": {} }
+        "required": [
+          "call",
+          "observation"
+        ],
+        "properties": {
+          "call": {
+            "type": "object"
+          },
+          "observation": {}
+        }
       }
     }
   }

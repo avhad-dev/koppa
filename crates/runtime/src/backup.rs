@@ -1,4 +1,4 @@
-//! Backup and restore of durable state: the database and the vault's notes.
+//! Backup and restore of durable state: the database, notes and skills.
 //!
 //! Not included: the owner token, which is a credential; workspaces, which are
 //! disposable; and the vault index, which is derived.
@@ -15,10 +15,13 @@ fn private_dir(path: &Path) -> Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
-/// Copy note files, which are the only `.md` entries of a vault. A note may be
-/// a symlink; its content is copied. One that leads nowhere is an error, not a
-/// silent omission. Names that start with a dot belong to editors.
-fn copy_notes(from: &Path, to: &Path) -> Result<()> {
+/// Notes and skills are the only `.md` entries of these directories.
+const DOCUMENTS: [&str; 2] = ["vault", "skills"];
+
+/// Copy the documents of one directory. One may be a symlink; its content is
+/// copied. One that leads nowhere is an error, not a silent omission.
+/// Names that start with a dot belong to editors.
+fn copy_documents(from: &Path, to: &Path) -> Result<()> {
     private_dir(to)?;
     let entries = match std::fs::read_dir(from) {
         // Absent, and not a symlink to a drive that is not mounted.
@@ -29,8 +32,8 @@ fn copy_notes(from: &Path, to: &Path) -> Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let hidden = name.as_encoded_bytes().starts_with(b".");
-        let is_note = !hidden && Path::new(&name).extension().is_some_and(|e| e == "md");
-        if !is_note {
+        let is_document = !hidden && Path::new(&name).extension().is_some_and(|e| e == "md");
+        if !is_document {
             continue;
         }
         let broken = |e: Error| Error::new(e.kind(), format!("{}: {e}", entry.path().display()));
@@ -50,12 +53,22 @@ fn copy_notes(from: &Path, to: &Path) -> Result<()> {
 /// Write a new backup directory. It is complete only if this returns `Ok`.
 pub fn backup(engine: &Engine, dest: &Path) -> std::result::Result<(), EngineError> {
     private_dir(dest)?;
-    copy_notes(&engine.root().join("vault"), &dest.join("vault"))?;
-    // Last, so that a backup without a database is recognizably incomplete.
-    engine.store()?.backup(&dest.join(DATABASE))?;
-    Store::verify(&dest.join(DATABASE))?;
-    File::open(dest)?.sync_all()?;
-    Ok(())
+    let write = || -> std::result::Result<(), EngineError> {
+        for dir in DOCUMENTS {
+            copy_documents(&engine.root().join(dir), &dest.join(dir))?;
+        }
+        // Last, so that a backup cut short by a crash is recognizably incomplete.
+        engine.store()?.backup(&dest.join(DATABASE))?;
+        Store::verify(&dest.join(DATABASE))?;
+        File::open(dest)?.sync_all()?;
+        Ok(())
+    };
+    let result = write();
+    if result.is_err() {
+        // Created above, so nothing else is in it.
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    result
 }
 
 /// Create a new state directory from a backup, once the copy is verified.
@@ -79,7 +92,9 @@ pub fn restore(source: &Path, state: &Path) -> std::result::Result<(), EngineErr
     let tmp = Path::new(&tmp);
     private_dir(tmp)?;
     let build = || -> std::result::Result<(), EngineError> {
-        copy_notes(&source.join("vault"), &tmp.join("vault"))?;
+        for dir in DOCUMENTS {
+            copy_documents(&source.join(dir), &tmp.join(dir))?;
+        }
         let mut db = File::options()
             .write(true)
             .create_new(true)

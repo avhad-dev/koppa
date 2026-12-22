@@ -4,45 +4,155 @@
   "description": "Body of POST /v1/tasks and of `koppa submit` files.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "objective", "acceptance", "provider"],
+  "required": [
+    "version",
+    "objective",
+    "acceptance",
+    "provider"
+  ],
   "properties": {
-    "version": { "const": 1 },
-    "objective": { "type": "string", "pattern": "\\S" },
+    "version": {
+      "const": 1
+    },
+    "objective": {
+      "type": "string",
+      "pattern": "\\S"
+    },
     "acceptance": {
       "type": "array",
       "minItems": 1,
-      "items": { "type": "string", "pattern": "^file:[^:]+.*:(sha256:[0-9a-f]{64}|equals:[\\s\\S]*)$" }
+      "items": {
+        "type": "string",
+        "pattern": "^file:[^:]+.*:(sha256:[0-9a-f]{64}|equals:[\\s\\S]*)$"
+      }
     },
     "provider": {
       "oneOf": [
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "steps"],
-          "properties": { "kind": { "const": "script" }, "steps": { "type": "array" } }
+          "required": [
+            "kind",
+            "steps"
+          ],
+          "properties": {
+            "kind": {
+              "const": "script"
+            },
+            "steps": {
+              "type": "array"
+            }
+          }
         },
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "argv"],
+          "required": [
+            "kind"
+          ],
           "properties": {
-            "kind": { "const": "process" },
-            "argv": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+            "kind": {
+              "const": "skill"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "argv"
+          ],
+          "properties": {
+            "kind": {
+              "const": "process"
+            },
+            "argv": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string"
+              }
+            }
           }
         }
       ]
+    },
+    "repo": {
+      "description": "Work in a new worktree of this local Git checkout.",
+      "type": "string",
+      "pattern": "^/"
+    },
+    "skills": {
+      "description": "Installed skills to show the provider.",
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "string",
+        "maxLength": 100,
+        "pattern": "^[a-z0-9][a-z0-9-]*$"
+      }
+    },
+    "pricing": {
+      "description": "Microdollars per million tokens, to estimate cost.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input",
+        "output"
+      ],
+      "properties": {
+        "input": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "output": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
     },
     "limits": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000 },
-        "command_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
-        "output_bytes": { "type": "integer", "minimum": 1, "maximum": 16777216 },
-        "scratch_bytes": { "type": "integer", "minimum": 1, "maximum": 4294967296 },
-        "memory_bytes": { "type": "integer", "minimum": 1, "maximum": 1099511627776 },
-        "processes": { "type": "integer", "minimum": 1, "maximum": 4096 },
-        "file_bytes": { "type": "integer", "minimum": 1, "maximum": 1099511627776 }
+        "max_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "command_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "output_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777216
+        },
+        "scratch_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967296
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1099511627776
+        },
+        "processes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "file_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1099511627776
+        }
       }
     }
   }

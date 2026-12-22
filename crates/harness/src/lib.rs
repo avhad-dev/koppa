@@ -3,13 +3,17 @@
 #![forbid(unsafe_code)]
 
 mod provider;
+mod skill;
 mod tools;
 
 pub use provider::{
     parse_reply, Context, Exchange, Proposal, Provider, ProviderError, Reply, ScriptProvider,
+    SkillProvider, Usage,
 };
+pub use skill::{Skill, MAX_SKILL_BYTES};
 pub use tools::{
-    Execution, Grant, Limits, Refusal, Scope, ToolExecutor, ToolRequest, MAX_FILE_BYTES, TOOLS,
+    Execution, Grant, Limits, Refusal, Repository, Scope, ToolExecutor, ToolRequest,
+    MAX_FILE_BYTES, TOOLS,
 };
 
 use serde_json::Value;
@@ -26,6 +30,7 @@ pub enum Flow {
 #[derive(Debug)]
 pub struct StepReport<'a> {
     pub elapsed: Duration,
+    pub context: &'a Context,
     pub reply: Result<&'a Reply, &'a ProviderError>,
 }
 
@@ -62,6 +67,7 @@ pub fn run<H: Host>(
             let reply = provider.propose(&context, &|| host.cancelled());
             host.observe(StepReport {
                 elapsed: start.elapsed(),
+                context: &context,
                 reply: reply.as_ref(),
             })?;
             match reply {

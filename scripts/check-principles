@@ -189,8 +189,8 @@ def query(state, sql):
 @gate(6, "crash")
 def crash(log):
     # SIGKILL of the real CLI and server at named checkpoints, then recovery.
-    log.tests("koppa-app", "crash_", 3)
-    log.tests("koppa-app", "a_lost_workspace", 1)
+    log.tests("koppa-app", "crash_", 7 if LINUX else 3)
+    log.tests("koppa-app", "a_lost_", 2 if LINUX else 1)
     log.tests("koppa-app", "a_waiting_resume", 1)
     log.tests("koppa-app", "cancel_", 6 if LINUX else 3)
     log.tests("koppa-runtime", "a_failed_write", 1)
@@ -208,6 +208,7 @@ def replay(log):
     log.tests("koppa-runtime", "replay_", 2)
     log.tests("koppa-app", "replay_", 3)
     log.tests("koppa-app", "live_worker_excludes", 1)
+    log.tests("koppa-runtime", "fence_", 1)
 
 
 # --- 8 -----------------------------------------------------------------------
@@ -217,7 +218,11 @@ def security(log):
     log.tests("koppa-runtime", "path_traversal", 1)
     log.tests("koppa-harness", "", 3)
     log.tests("koppa-app", "auth_", 1)
-    log.tests("koppa-app", "security_", 4 if LINUX else 2)
+    log.tests("koppa-runtime", "an_executor_can_be_replaced", 1)
+    log.tests("koppa-app", "security_", 6 if LINUX else 2)
+    log.tests("koppa-app", "skills_are_fixed", 1 if LINUX else 0)
+    log.tests("koppa-app", "missing_sandbox", 1 if LINUX else 0)
+    log.tests("koppa-app", "landlock_", 2 if LINUX else 0)
     log.tests("koppa-app", "limits_", 3 if LINUX else 1)
     log.tests("koppa-app", "https_", 1)
     log.tests("koppa-app", "provider_without_a_sandbox", 1)
@@ -299,6 +304,7 @@ def interop(log):
             "task": [task],
             "event": log.run(*cli, "events", task["id"]).splitlines(),
             "effect": view["effects"],
+            "step": view["steps"],
             "submission": [submission],
             "context": [captured_context(log, cli, tmp, submission)],
         }
@@ -310,6 +316,8 @@ def interop(log):
         events.write_text(events.read_text().replace('"seq":1,', '"seq":"1",'))
         log.run(sys.executable, "scripts/check-schemas", f"event={events}", fails=True)
     log.tests("koppa-app", "interop_", 1 if LINUX else 0)
+    # The same skill through the built-in and the subprocess provider.
+    log.tests("koppa-app", "acceptance_skill", 1 if LINUX else 0)
 
 
 # --- 12 ----------------------------------------------------------------------
@@ -317,6 +325,7 @@ def interop(log):
 def audit(log):
     log.tests("koppa-runtime", "audit_", 2)
     log.tests("koppa-app", "audit_", 2)
+    log.tests("koppa-runtime", "telemetry_", 1)
 
 
 # --- 13 ----------------------------------------------------------------------
@@ -372,6 +381,7 @@ def integrity(log):
     log.tests("koppa-runtime", "integrity_", 2)
     log.tests("koppa-vault", "", 8)
     log.tests("koppa-app", "integrity_", 1)
+    log.tests("koppa-app", "cleanup_", 1 if LINUX else 0)
 
 
 # --- 15 ----------------------------------------------------------------------

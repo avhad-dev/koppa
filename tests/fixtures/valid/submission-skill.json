@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "objective": "Write the release note",
+  "acceptance": [
+    "file:NOTE:equals:hello from the worktree\n"
+  ],
+  "provider": {
+    "kind": "skill"
+  },
+  "repo": "/tmp/project",
+  "skills": [
+    "release-note"
+  ],
+  "pricing": {
+    "input": 3000000,
+    "output": 15000000
+  }
+}

@@ -5,10 +5,13 @@
 //! optionally one writable directory at `/workspace`. It has no network, no
 //! host environment, no inherited descriptors and its own PID namespace that
 //! dies with this process. A system call filter (`seccomp`) covers what has no
-//! namespace. A second stage inside (`confine`) sets resource limits.
-use crate::{confine, seccomp};
+//! namespace. A second stage inside (`confine`) sets resource limits and applies
+//! Landlock to the same paths, independently of the mounts.
+use crate::confine::{self, Policy};
+use crate::seccomp;
 use koppa_harness::Limits;
 use rustix::io::{fcntl_setfd, FdFlags};
+use rustix::process::{setrlimit, Resource, Rlimit};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -33,6 +36,18 @@ const TOOLCHAIN: [&str; 7] = [
     "/opt",
 ];
 
+/// Writable in every sandbox: bounded scratch and harmless devices.
+const WRITABLE: [&str; 8] = [
+    "/tmp",
+    "/dev/shm",
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+];
+
 /// Confinement could not be established, so nothing was run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unavailable(pub String);
@@ -51,6 +66,18 @@ pub struct Output {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub truncated: bool,
+}
+
+/// Host paths made visible in addition to the toolchain.
+#[derive(Clone, Copy, Default)]
+pub struct Mounts<'a> {
+    /// Writable at `/workspace`, which is also the working directory. A `.git`
+    /// file in it, the pointer of a Git worktree, stays read-only.
+    pub workspace: Option<&'a Path>,
+    /// Read-only, at the given path or at the same path as on the host.
+    pub read_only: &'a [(PathBuf, Option<&'a str>)],
+    /// Writable, at the same path as on the host.
+    pub writable: &'a [PathBuf],
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +101,22 @@ impl Sandbox {
         Sandbox { bwrap, helper }
     }
 
+    /// See `seccomp`. This process gives up its own core dumps with it, which
+    /// would hold prompts and the owner's token.
+    fn stop_core_dumps() -> Result<(), Unavailable> {
+        let one = Rlimit {
+            current: Some(1),
+            maximum: Some(1),
+        };
+        let pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern");
+        // Zero, where it cannot be raised, only works for dumps to plain files.
+        let piped = !pattern.is_ok_and(|p| !p.starts_with(['|', '@']));
+        match setrlimit(Resource::Core, one) {
+            Err(e) if piped => Err(Unavailable(format!("cannot turn off core dumps: {e}"))),
+            _ => Ok(()),
+        }
+    }
+
     fn base(&self, limits: &Limits) -> Result<Command, Unavailable> {
         if !cfg!(target_os = "linux") {
             return Err(Unavailable("no verified backend on this platform".into()));
@@ -82,6 +125,7 @@ impl Sandbox {
             .bwrap
             .as_ref()
             .ok_or_else(|| Unavailable("bwrap not found".into()))?;
+        Sandbox::stop_core_dumps()?;
         let mut c = Command::new(bwrap);
         c.env_clear().args([
             "--unshare-all",
@@ -159,38 +203,64 @@ impl Sandbox {
         limits: &Limits,
         stop: impl Fn() -> bool,
     ) -> Result<Output, Unavailable> {
-        self.run_with(argv, workspace, &[], Vec::new(), limits, stop)
+        let mounts = Mounts {
+            workspace,
+            ..Mounts::default()
+        };
+        self.run_with(argv, mounts, Vec::new(), limits, stop)
     }
 
-    /// `run` with extra read-only mounts (host path, sandbox path) and stdin.
+    /// `run` with extra mounts and stdin.
     pub fn run_with(
         &self,
         argv: &[String],
-        workspace: Option<&Path>,
-        read_only: &[(PathBuf, String)],
+        mounts: Mounts<'_>,
         stdin: Vec<u8>,
         limits: &Limits,
         stop: impl Fn() -> bool,
     ) -> Result<Output, Unavailable> {
         let mut c = self.base(limits)?;
-        if let Some(ws) = workspace {
+        let mut policy = Policy {
+            memory_bytes: limits.memory_bytes,
+            processes: limits.processes,
+            file_bytes: limits.file_bytes,
+            read: TOOLCHAIN.map(PathBuf::from).to_vec(),
+            write: WRITABLE.map(PathBuf::from).to_vec(),
+        };
+        policy
+            .read
+            .extend(["/proc", "/dev", HELPER].map(PathBuf::from));
+        let present = |p: &Path| match p.exists() {
+            true => Ok(()),
+            false => Err(Unavailable(format!("{} does not exist", p.display()))),
+        };
+        if let Some(ws) = mounts.workspace {
             if !ws.is_dir() {
                 return Err(Unavailable("workspace is missing".into()));
             }
             c.arg("--bind")
                 .arg(ws)
                 .args(["/workspace", "--chdir", "/workspace"]);
-        }
-        for (host, inside) in read_only {
-            if !host.exists() {
-                return Err(Unavailable(format!("{} does not exist", host.display())));
+            let pointer = ws.join(".git");
+            if pointer.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                c.arg("--ro-bind").arg(pointer).arg("/workspace/.git");
             }
-            c.arg("--ro-bind").arg(host).arg(inside);
+            policy.write.push("/workspace".into());
+        }
+        for (host, inside) in mounts.read_only {
+            present(host)?;
+            let inside = inside.map_or(host.clone(), PathBuf::from);
+            c.arg("--ro-bind").arg(host).arg(&inside);
+            policy.read.push(inside);
+        }
+        for path in mounts.writable {
+            present(path)?;
+            c.arg("--bind").arg(path).arg(path);
+            policy.write.push(path.clone());
         }
         let failed = |e: std::io::Error| Unavailable(format!("cannot start bwrap: {e}"));
         let filter = seccomp::filter().map_err(failed)?;
         c.args(["--seccomp", &filter.as_raw_fd().to_string()]);
-        let limit = [limits.memory_bytes, limits.processes, limits.file_bytes];
         c.arg("--ro-bind")
             .arg(&self.helper)
             .args([
@@ -201,7 +271,7 @@ impl Sandbox {
                 HELPER,
                 confine::SUBCOMMAND,
             ])
-            .args(limit.map(|n| n.to_string()))
+            .arg(policy.encode())
             .args(argv);
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())

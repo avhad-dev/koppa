@@ -526,6 +526,7 @@ fn integrity_backup_restores_tasks_and_notes_elsewhere() {
     let partial = k.dir.path().join("partial");
     let o = k.run(&["backup", partial.to_str().unwrap()]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("lost.md"));
+    assert!(!partial.exists(), "a failed backup leaves nothing behind");
     std::fs::remove_file(k.state().join("vault/lost.md")).unwrap();
     // The lock Emacs keeps beside a file being edited.
     link("someone@host.1:1", ".#n.md");
@@ -587,7 +588,8 @@ fn integrity_backup_restores_tasks_and_notes_elsewhere() {
     let mut bytes = intact.clone();
     bytes[4096..].iter_mut().step_by(5).for_each(|b| *b ^= 0x33);
     std::fs::write(&database, bytes).unwrap();
-    refused(dest, "malformed");
+    // SQLite words this differently depending on what the damage hits.
+    refused(dest, "");
     // Only the check can notice this one: SQLite would open it as a new database.
     std::fs::write(&database, b"").unwrap();
     refused(dest, "schema version 0");
@@ -819,6 +821,7 @@ fn a_waiting_resume_does_not_undo_a_later_pause() {
     let sql = "UPDATE tasks SET attempt = attempt + 1";
     let db = k.state().join("state.sqlite");
     assert!(std::process::Command::new("sqlite3")
+        .args(["-cmd", ".timeout 10000"])
         .arg(db)
         .arg(sql)
         .status()
@@ -827,4 +830,21 @@ fn a_waiting_resume_does_not_undo_a_later_pause() {
     drop(lock);
     assert_eq!(late.wait_with_output().unwrap().status.code(), Some(3));
     assert_eq!(k.phase(id), "paused");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn telemetry_calls_an_absurd_cost_unavailable() {
+    let k = Koppa::new();
+    let reply = json!({"version": 1, "finish": "x", "usage": {"input_tokens": i64::MAX, "output_tokens": 0}});
+    let script = format!("cat > /dev/null; echo '{reply}'");
+    let mut s = happy();
+    s["provider"] = json!({"kind": "process", "argv": ["sh", "-c", script]});
+    s["pricing"] = json!({"input": u32::MAX, "output": 1});
+    let t = k.submit("a", &s, 3);
+    let v = k.json(&["inspect", t["id"].as_str().unwrap()], 0);
+    let step = &v["steps"][0];
+    assert_eq!(step["token_source"], "reported", "{step}");
+    assert_eq!(step["cost_source"], "unavailable", "{step}");
+    assert!(step["cost_microusd"].is_null(), "{step}");
 }

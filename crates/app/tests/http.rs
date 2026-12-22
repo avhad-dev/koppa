@@ -487,8 +487,8 @@ fn limits_on_pages_and_event_streams() {
     drop(streams);
     wait("a free stream", || {
         let mut head = [0; 12];
-        open().read_exact(&mut head).unwrap();
-        &head == b"HTTP/1.1 200"
+        // Refused or cut off counts as "not yet".
+        open().read_exact(&mut head).is_ok() && &head == b"HTTP/1.1 200"
     });
 }
 
@@ -502,6 +502,7 @@ fn security_internal_errors_stay_internal() {
         .to_string();
     s.wait_for(&id, "succeeded");
     let damage = std::process::Command::new("sqlite3")
+        .args(["-cmd", ".timeout 10000"])
         .arg(k.state().join("state.sqlite"))
         .arg("UPDATE tasks SET phase = 'nonsense'")
         .status();
