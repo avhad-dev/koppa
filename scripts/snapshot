@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Export the staged tree as an isolated read-only checkout for evaluation.
+# usage: snapshot DEST   (DEST must not exist; build output must go elsewhere)
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+dest=${1:?usage: snapshot DEST}
+[[ ! -e $dest ]] || { echo "refusing to reuse $dest" >&2; exit 1; }
+tree=$(git -C "$repo" write-tree)
+git clone -q --no-checkout --no-hardlinks "$repo" "$dest"
+git -C "$dest" remote remove origin
+git -C "$dest" read-tree "$tree"
+git -C "$dest" checkout-index -a
+find "$dest" -path "$dest/.git" -prune -o -type f -exec chmod a-w {} +
+find "$dest" -path "$dest/.git" -prune -o -type d -exec chmod a-w {} +
+echo "$tree"

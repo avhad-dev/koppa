@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""The 16 engineering gates from SPEC.md. Each has positive and negative checks.
+
+usage: check-principles [GATE...]   (default: all; a partial run never passes as full)
+Evidence goes to $KOPPA_EVIDENCE (default: <target>/evidence)."""
+import concurrent.futures
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+os.chdir(ROOT)
+TARGET = pathlib.Path(os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target")))
+EVIDENCE = pathlib.Path(os.environ.get("KOPPA_EVIDENCE", TARGET / "evidence"))
+LINUX = platform.system() == "Linux"
+CARGO = ["--locked", "--offline"]
+FIXTURE = TARGET / "debug/examples/fixture"
+GATES = {}
+
+
+class Fail(Exception):
+    pass
+
+
+def need(ok, message):
+    if not ok:
+        raise Fail(message)
+
+
+def gate(number, name):
+    def register(function):
+        need(number not in GATES, f"duplicate gate {number}")
+        GATES[number] = (name, function)
+        return function
+
+    return register
+
+
+class Log:
+    """Commands and notes recorded as one gate's evidence."""
+
+    def __init__(self):
+        self.lines, self.not_verified = [], []
+
+    def note(self, text):
+        self.lines.append(text)
+
+    def run(self, *argv, fails=False, **kwargs):
+        argv = [str(a) for a in argv]
+        kwargs.setdefault("timeout", 300)
+        p = subprocess.run(argv, capture_output=True, text=True, **kwargs)
+        shown = " ".join(argv).replace(str(ROOT) + "/", "")
+        self.note(f"$ {shown[:300]} -> exit {p.returncode}" + (" (failure expected)" if fails else ""))
+        if (p.returncode != 0) != fails:
+            raise Fail(f"{shown[:300]}: exit {p.returncode}\n{(p.stdout + p.stderr)[-3000:]}")
+        return p.stdout + p.stderr
+
+    def tests(self, package, pattern, at_least):
+        """Run matching Rust tests; too few matches is a failure, not a pass."""
+        out = self.run("cargo", "test", *CARGO, "-p", package, "--all-features", pattern)
+        passed = sum(int(n) for n in re.findall(r"(\d+) passed", out))
+        need(passed >= at_least, f"{package} '{pattern}': {passed} tests ran, need {at_least}")
+        self.note(f"  {passed} tests passed")
+
+
+# --- 1 -----------------------------------------------------------------------
+LAYERS = {
+    "koppa-domain": set(),
+    "koppa-harness": {"koppa-domain"},
+    "koppa-vault": {"koppa-domain"},
+    "koppa-runtime": {"koppa-domain", "koppa-harness", "koppa-vault"},
+    "koppa-app": {"koppa-domain", "koppa-harness", "koppa-vault", "koppa-runtime"},
+}
+
+
+def dependency_violations(packages, documented):
+    bad = []
+    for package in packages:
+        name = package["name"]
+        for d in package["dependencies"]:
+            if d["name"] in LAYERS:
+                if d["name"] not in LAYERS[name]:
+                    bad.append(f"{name} -> {d['name']}")
+            elif d["name"] not in documented:
+                bad.append(f"{name} -> {d['name']} is not justified")
+            elif name == "koppa-domain" and d["kind"] != "dev":
+                bad.append(f"{name} -> {d['name']} (kernel must stay pure)")
+    return bad
+
+
+@gate(1, "minimalism")
+def minimalism(log):
+    meta = json.loads(
+        subprocess.check_output(["cargo", "metadata", *CARGO, "--no-deps", "--format-version=1"])
+    )
+    documented = set(re.findall(r"^\| `([\w-]+)`", pathlib.Path("docs/dependencies.md").read_text(), re.M))
+    packages = meta["packages"]
+    need({p["name"] for p in packages} == set(LAYERS), "unexpected workspace packages")
+    bad = dependency_violations(packages, documented)
+    need(not bad, f"forbidden dependencies: {bad}")
+    used = {d["name"] for p in packages for d in p["dependencies"]} - set(LAYERS)
+    need(documented == used, f"stale dependency inventory: {documented ^ used}")
+    for name, dep in [("koppa-domain", "koppa-runtime"), ("koppa-domain", "rusqlite"),
+                      ("koppa-vault", "koppa-runtime"), ("koppa-app", "left-pad")]:
+        forged = [{"name": name, "dependencies": [{"name": dep, "kind": None}]}]
+        need(dependency_violations(forged, documented), f"forged edge {name} -> {dep} accepted")
+    log.note(f"{len(packages)} packages, {len(used)} justified external dependencies, 4 forged edges rejected")
+
+
+# --- 2 -----------------------------------------------------------------------
+@gate(2, "reproducibility")
+def reproducibility(log):
+    locks = [pathlib.Path("Cargo.lock"), pathlib.Path("flake.lock")]
+    before = [hashlib.sha256(p.read_bytes()).hexdigest() for p in locks]
+    log.run("nix", "build", "--no-link", "--no-update-lock-file", ".#default")
+    # Builds the package again and fails unless the output is bit-identical.
+    log.run("nix", "build", "--no-link", "--no-update-lock-file", "--rebuild", ".#default")
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copytree("crates", f"{tmp}/crates")
+        shutil.copy("Cargo.lock", tmp)
+        os.chmod(f"{tmp}/Cargo.lock", 0o644)
+        pathlib.Path(tmp, "Cargo.toml").write_text(
+            pathlib.Path("Cargo.toml").read_text().replace('tempfile = "3"', 'tempfile = "2"'))
+        log.run("cargo", "metadata", *CARGO, "--format-version=1", fails=True, cwd=tmp)
+    need(before == [hashlib.sha256(p.read_bytes()).hexdigest() for p in locks], "a lock file changed")
+    log.note("locks unchanged; a manifest that disagrees with the lock is refused")
+
+
+# --- 3 -----------------------------------------------------------------------
+@gate(3, "formal")
+def formal(log):
+    for script in ("scripts/formal", "scripts/conformance"):
+        for line in log.run(script).splitlines():
+            log.note("  " + line)
+    source = pathlib.Path("formal/lean/TaskKernel.lean").read_text()
+    lie = "theorem lie : 1 = 2 := "
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, extra in [("sorry", lie + "by sorry"), ("axiom", "axiom cheat : False\n" + lie + "cheat.elim"),
+                            ("wrong", lie + "by decide")]:
+            bad = pathlib.Path(tmp, f"{name}.lean")
+            bad.write_text(source + "\n" + extra + "\n")
+            log.run("scripts/formal", "lean", bad, fails=True)
+
+
+# --- 4 -----------------------------------------------------------------------
+def missing_forbid(sources):
+    return [name for name, text in sources if "#![forbid(unsafe_code)]" not in text]
+
+
+@gate(4, "static")
+def static(log):
+    log.run("cargo", "fmt", "--all", "--", "--check")
+    log.run("cargo", "clippy", *CARGO, "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings")
+    log.run("cargo", "clippy", *CARGO, "--workspace", "--", "-D", "warnings")
+    shell = [p for p in pathlib.Path("scripts").iterdir() if p.read_text().startswith("#!/usr/bin/env bash")]
+    need(len(shell) >= 5, "shell scripts not found")
+    log.run("shellcheck", *shell)
+    log.run("nixfmt", "--check", "flake.nix")
+    roots = [p for p in pathlib.Path("crates").glob("*/*/*.rs")
+             if p.name in ("lib.rs", "main.rs") or p.parent.name in ("tests", "examples")]
+    sources = [(str(p), p.read_text()) for p in roots]
+    need(len(sources) >= 5 and not missing_forbid(sources), f"unsafe not forbidden: {missing_forbid(sources)}")
+    need(missing_forbid([("x", "fn main() {}")]) == ["x"], "the unsafe check cannot fail")
+    log.note(f"{len(sources)} crate roots forbid unsafe code")
+
+
+# --- 5 -----------------------------------------------------------------------
+@gate(5, "property")
+def properties(log):
+    log.tests("koppa-domain", "", 3)
+
+
+# --- 6 -----------------------------------------------------------------------
+def query(state, sql):
+    with sqlite3.connect(f"file:{state}/state.sqlite?mode=ro", uri=True) as db:
+        return db.execute(sql).fetchall()
+
+
+def park_and_kill(argv, checkpoint, tmp):
+    """Start argv, wait until it parks at `checkpoint`, and SIGKILL it."""
+    marker = pathlib.Path(tmp, "marker")
+    marker.unlink(missing_ok=True)
+    env = {**os.environ, "KOPPA_PARK_AT": checkpoint, "KOPPA_PARK_FILE": str(marker)}
+    p = subprocess.Popen([str(a) for a in argv], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 20
+    while not marker.exists():
+        need(p.poll() is None and time.monotonic() < deadline, f"never parked at {checkpoint}")
+        time.sleep(0.01)
+    p.kill()
+    need(p.wait() == -signal.SIGKILL, "process was not killed")
+
+
+@gate(6, "crash")
+def crash(log):
+    for checkpoint, written in [("before_effect", False), ("after_effect", True), ("verifying", True)]:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = pathlib.Path(tmp, "state")
+            park_and_kill([FIXTURE, "run", state], checkpoint, tmp)
+            [(task, phase, opened)] = query(state, "SELECT id, phase, open FROM tasks")
+            artifact = state / task / "artifact.txt"
+            need(artifact.exists() == written, f"{checkpoint}: unexpected world state")
+            need((opened == "reconcilable") == (checkpoint != "verifying"), f"{checkpoint}: intent not durable")
+            stamp = artifact.stat().st_ino if written else None
+            log.run(FIXTURE, "recover", state)
+            [(phase, attempt, effects)] = query(state, "SELECT phase, attempt, effects FROM tasks")
+            need((phase, attempt, effects) == ("succeeded", 2, 1), f"{checkpoint}: {phase} {attempt} {effects}")
+            need(artifact.read_text() == "hello koppa\n", "wrong artifact")
+            # Writes rename a new inode into place, so the same inode means no replay.
+            need(stamp in (None, artifact.stat().st_ino), f"{checkpoint}: the effect was replayed")
+            log.note(f"killed at {checkpoint}: recovered, one effect, replayed={not written}")
+
+
+# --- 7 -----------------------------------------------------------------------
+@gate(7, "replay")
+def replay(log):
+    log.tests("koppa-runtime", "replay_", 2)
+    with tempfile.TemporaryDirectory() as tmp:
+        log.run(FIXTURE, "run", tmp)
+        first = query(tmp, "SELECT * FROM events")
+        log.run(FIXTURE, "run", tmp)
+        need(first and first == query(tmp, "SELECT * FROM events"), "a repeated submission did something")
+    log.note("resubmitting a finished task changed nothing")
+
+
+# --- 8 -----------------------------------------------------------------------
+@gate(8, "security")
+def security(log):
+    log.tests("koppa-runtime", "auth_", 1)
+    log.tests("koppa-runtime", "path_traversal", 1)
+    log.tests("koppa-runtime", "sandbox_", 5 if LINUX else 1)
+    if not LINUX:
+        log.not_verified.append("Linux isolation target (not applicable to this host)")
+    with tempfile.TemporaryDirectory() as tmp:
+        clean, planted = pathlib.Path(tmp, "clean"), pathlib.Path(tmp, "planted")
+        files = subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0")
+        for f in filter(None, files):
+            (clean / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, clean / f)
+        log.run("gitleaks", "dir", "--no-banner", clean)
+        planted.mkdir()
+        fake = "ghp_" + hashlib.sha256(b"koppa fixture").hexdigest()[:36]
+        (planted / "config").write_text(f"github_token = {fake}\n")
+        log.run("gitleaks", "dir", "--no-banner", planted, fails=True)
+    db = os.environ["KOPPA_ADVISORY_DB"]
+    log.run("cargo", "audit", "--no-fetch", "--stale", "--deny", "warnings", "--db", db)
+    log.note(f"advisory snapshot: {os.environ['KOPPA_ADVISORY_DATE'][:8]} (pinned in flake.lock)")
+    log.run("cargo", "deny", "--offline", "--locked", "--all-features", "check", "bans", "licenses", "sources")
+
+
+# --- 9 -----------------------------------------------------------------------
+@gate(9, "schema")
+def schema(log):
+    log.note(log.run(sys.executable, "scripts/check-schemas").strip())
+
+
+# --- 10 ----------------------------------------------------------------------
+@gate(10, "portability")
+def portability(log):
+    host = f"{platform.machine().replace('arm64', 'aarch64')}-{platform.system().lower()}"
+    for system in ("x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin"):
+        out = log.run("nix", "eval", "--raw", "--no-update-lock-file", f".#packages.{system}.default.drvPath")
+        need("/nix/store/" in out, f"{system} does not evaluate")
+        if system != host:
+            log.not_verified.append(f"{system}: evaluated, not built")
+    log.run("nix", "eval", "--raw", "--no-update-lock-file", ".#packages.riscv64-none.default.drvPath", fails=True)
+    log.run("nix", "build", "--no-link", "--no-update-lock-file", ".#default")
+    log.note(log.run(sys.executable, "scripts/check-ios").strip())
+    if shutil.which("xcodebuild") and subprocess.run(["xcodebuild", "-version"], capture_output=True).returncode == 0:
+        log.run("xcodebuild", "-project", "clients/ios/Koppa.xcodeproj", "-scheme", "Koppa", "-sdk", "iphonesimulator",
+                "-derivedDataPath", TARGET / "ios", "CODE_SIGNING_ALLOWED=NO", "build", timeout=1200)
+    else:
+        log.not_verified.append("native iOS build and tests (no Xcode on this host)")
+
+
+# --- 11 ----------------------------------------------------------------------
+@gate(11, "interop")
+def interop(log):
+    with tempfile.TemporaryDirectory() as tmp:
+        log.run(FIXTURE, "run", f"{tmp}/state")
+        wire = pathlib.Path(tmp, "events.jsonl")
+        wire.write_text(log.run(FIXTURE, "dump", f"{tmp}/state"))
+        log.note(log.run(sys.executable, "scripts/check-schemas", f"event={wire}").strip())
+        wire.write_text(wire.read_text().replace('"seq":1,', '"seq":"1",'))
+        log.run(sys.executable, "scripts/check-schemas", f"event={wire}", fails=True)
+
+
+# --- 12 ----------------------------------------------------------------------
+@gate(12, "audit")
+def audit(log):
+    log.tests("koppa-runtime", "audit_", 2)
+
+
+# --- 13 ----------------------------------------------------------------------
+def peak_memory(child):
+    """Highest VmHWM seen until `child` exits, in KiB; None where unavailable.
+
+    Not ru_maxrss: Linux carries that across exec, so it reports this script."""
+    peak = None
+    while child.poll() is None:
+        try:
+            status = pathlib.Path(f"/proc/{child.pid}/status").read_text()
+            peak = max(peak or 0, *map(int, re.findall(r"VmHWM:\s+(\d+) kB", status)), 0)
+        except OSError:
+            pass
+        time.sleep(0.005)
+    return peak
+
+
+@gate(13, "performance")
+def performance(log):
+    tasks = 100
+    with tempfile.TemporaryDirectory() as tmp:
+        start = time.monotonic()
+        child = subprocess.Popen([FIXTURE, "run", tmp, str(tasks)])
+        memory = peak_memory(child)
+        seconds = time.monotonic() - start
+        need(child.returncode == 0, f"workload failed: {child.returncode}")
+        need(query(tmp, "SELECT count(*) FROM tasks WHERE phase='succeeded'") == [(tasks,)], "workload incomplete")
+    limit = 15.0  # see docs/performance.md
+    log.note(f"{tasks} durable tasks in {seconds:.2f}s ({1000 * seconds / tasks:.1f} ms each), limit {limit}s; "
+             f"{platform.system()} {platform.release()} {platform.machine()}, {os.cpu_count()} CPUs; "
+             f"peak memory {f'{memory} KiB' if memory else 'unavailable'}")
+    need(seconds < limit, f"workload took {seconds:.1f}s, limit {limit}s")
+
+
+# --- 14 ----------------------------------------------------------------------
+@gate(14, "integrity")
+def integrity(log):
+    log.tests("koppa-runtime", "integrity_", 1)
+
+
+# --- 15 ----------------------------------------------------------------------
+SUBJECT = re.compile(r"(build|chore|ci|docs|feat|fix|perf|refactor|style|test)(\([\w-]+\))?!?: [a-z].{0,70}[^.]")
+
+
+@gate(15, "governance")
+def governance(log):
+    planned = re.findall(r"[Cc]ommit `([^`]+)`", pathlib.Path("SPEC.md").read_text())
+    need(len(planned) == 4 and all(SUBJECT.fullmatch(s) for s in planned), f"milestone messages: {planned}")
+    for bad in ("Update stuff", "feat: ", "feat: Add thing.", "wip: x y"):
+        need(not SUBJECT.fullmatch(bad), f"bad subject accepted: {bad!r}")
+    subjects = log.run("git", "log", "--reverse", "--format=%s").splitlines()
+    need(all(SUBJECT.fullmatch(s) for s in subjects), f"unconventional history: {subjects}")
+    done = [s for s in subjects if s in planned]
+    need(done == planned[: len(done)], f"milestones out of order or repeated: {done}")
+    for n in range(1, len(done) + 1):
+        need(pathlib.Path(f"docs/verification/M{n}.md").exists(), f"M{n} has no tracked evidence")
+    need(list(pathlib.Path("docs/decisions").glob("0001-*.md")), "no ADR")
+    stray = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard"], text=True).split()
+    need(not stray, f"files outside the candidate: {stray}")
+    log.note(f"{len(done)} milestone commits, next: {(planned + ['none'])[len(done)]}; no untracked files")
+
+
+# --- 16 ----------------------------------------------------------------------
+@gate(16, "offline")
+def offline(log):
+    if not LINUX:
+        log.run("cargo", "build", *CARGO, "--workspace")
+        log.not_verified.append("network denial during the smoke (needs Linux namespaces)")
+        return
+    # Same host and files, but a network namespace with only loopback.
+    netless = ["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--die-with-parent", "--"]
+    probe = "import socket; socket.create_connection(('1.1.1.1', 443), 3)"
+    log.run(*netless, sys.executable, "-c", probe, fails=True)
+    log.run(*netless, "cargo", "build", *CARGO, "--workspace", "--all-features")
+    log.run(*netless, "./scripts/smoke")
+    log.note("build and smoke pass without a network")
+
+
+def execute(number):
+    name, function = GATES[number]
+    log, start = Log(), time.monotonic()
+    try:
+        function(log)
+        status, detail = "PASS", ""
+    except Exception as error:  # Any surprise is a failure, never a skip.
+        status, detail = "FAIL", f"{type(error).__name__}: {error}"
+    return {"gate": number, "name": name, "status": status, "seconds": round(time.monotonic() - start, 1),
+            "not_verified": log.not_verified, "evidence": log.lines, "detail": detail}
+
+
+def main():
+    wanted = [int(a) for a in sys.argv[1:]] or list(range(1, 17))
+    if set(GATES) != set(range(1, 17)):
+        sys.exit("FAIL: a required gate is missing")
+    # Share one build so parallel gates do not compile the same crates.
+    subprocess.run(["cargo", "test", "-q", *CARGO, "--workspace", "--all-features", "--no-run"], check=True)
+    subprocess.run(["cargo", "build", "-q", *CARGO, "--workspace", "--all-features", "--examples", "--bins"], check=True)
+    timed = [n for n in wanted if n == 13]  # Measured alone, after the others.
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        order = sorted((n for n in wanted if n != 13), key=lambda n: n not in (2, 3))
+        results = list(pool.map(execute, order))
+    results = sorted(results + [execute(n) for n in timed], key=lambda r: r["gate"])
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    (EVIDENCE / "gates.json").write_text(json.dumps(results, indent=1))
+    for r in results:
+        print(f"{r['gate']:2} {r['name']:<16} {r['status']} {r['seconds']:6.1f}s")
+        for item in r["not_verified"]:
+            print(f"     NOT_VERIFIED: {item}")
+        if r["detail"]:
+            print("     " + r["detail"].replace("\n", "\n     "))
+    failed = [r["gate"] for r in results if r["status"] != "PASS"]
+    print(f"{len(results) - len(failed)}/16 gates passed; evidence: {EVIDENCE}/gates.json")
+    if failed:
+        sys.exit(1)
+    if len(results) != 16:
+        sys.exit("PARTIAL: not a full verification")
+
+
+main()

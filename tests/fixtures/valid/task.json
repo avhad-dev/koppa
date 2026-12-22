@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "id": "fixture-1",
+  "objective": "Create artifact",
+  "acceptance": ["file:artifact.txt:sha256:df3429023a246b82a79d0758ba971445820ddde7e2a55e4a31698fc98907136a"],
+  "phase": "succeeded",
+  "attempt": 1,
+  "reason": null,
+  "created_ms": 1
+}

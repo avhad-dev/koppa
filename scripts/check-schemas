@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Validate fixtures against contracts (draft 2020-12).
+
+tests/fixtures/{valid,invalid}/<schema>[-case].json. Extra arguments
+`<schema>=<file>` validate live JSON lines, as gate 11 does.
+"""
+import json
+import pathlib
+import sys
+
+from jsonschema import Draft202012Validator
+
+root = pathlib.Path(__file__).resolve().parent.parent
+validators = {}
+for path in sorted((root / "contracts").glob("*.schema.json")):
+    schema = json.loads(path.read_text())
+    Draft202012Validator.check_schema(schema)
+    validators[path.name.removesuffix(".schema.json")] = Draft202012Validator(schema)
+
+failures, seen = [], {(kind, name): 0 for kind in ("valid", "invalid") for name in validators}
+for kind in ("valid", "invalid"):
+    for path in sorted((root / "tests/fixtures" / kind).glob("*.json")):
+        name = path.stem.split("-")[0]
+        seen[kind, name] += 1
+        if validators[name].is_valid(json.loads(path.read_text())) != (kind == "valid"):
+            failures.append(f"{kind}/{path.name}")
+failures += [f"no {kind} fixture for {name}" for (kind, name), n in seen.items() if n == 0]
+
+live = 0
+for argument in sys.argv[1:]:
+    name, file = argument.split("=", 1)
+    for line in pathlib.Path(file).read_text().splitlines():
+        live += 1
+        for error in validators[name].iter_errors(json.loads(line)):
+            failures.append(f"{file}: {error.message[:200]}")
+if sys.argv[1:] and not live:
+    failures.append("no live records")
+
+if failures:
+    sys.exit("FAIL: " + "; ".join(failures))
+print(f"schemas: {len(validators)} schemas, {sum(seen.values())} fixtures, {live} live records")

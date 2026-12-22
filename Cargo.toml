@@ -1,7 +1,23 @@
 [workspace]
 members = ["crates/domain", "crates/harness", "crates/runtime", "crates/vault", "crates/app"]
 resolver = "2"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+publish = false
+
+# Every entry is justified in docs/dependencies.md (checked by gate 1).
+[workspace.dependencies]
+koppa-domain = { path = "crates/domain" }
+koppa-harness = { path = "crates/harness" }
+koppa-runtime = { path = "crates/runtime" }
+koppa-vault = { path = "crates/vault" }
+close_fds = "0.3"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+rusqlite = { version = "0.44", features = ["fallible_uint"] }
+rustix = { version = "1.1", features = ["fs"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Formal checks: Lean proofs and axioms, the TLC model, and seeded bugs that
+# TLC must catch. Writes only to a temporary directory.
+# usage: formal [lean FILE]   (`lean` checks only the given Lean file)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export TLC_JAVA_OPTS="-Xmx1200m"
+
+lean_proofs() {
+  if grep -nEw 'sorry|admit|axiom|native_decide|unsafe|implemented_by' "$1"; then
+    echo 'FAIL: unproved or trusted step in the Lean model'
+    return 1
+  fi
+  lean -DwarningAsError=true "$1" >"$tmp/lean.out" || {
+    cat "$tmp/lean.out"
+    return 1
+  }
+  # Only Lean's three standard axioms may appear.
+  python3 - "$tmp/lean.out" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+found = re.findall(r"'([\w.]+)' depends on axioms: \[([^\]]*)\]", text)
+allowed = {"propext", "Classical.choice", "Quot.sound"}
+extra = {a.strip() for _, axioms in found for a in axioms.split(",")} - allowed
+if len(found) < 6 or extra:
+    sys.exit(f"FAIL: axiom report: {len(found)} theorems, unexpected axioms {extra}")
+print(f"lean: {len(found)} theorems proved, only standard axioms")
+PY
+}
+
+# model <name> <expected-text> <sed-expression applied to the config>
+model() {
+  local name=$1 expect=$2 edit=$3 dir="$tmp/$1"
+  mkdir "$dir"
+  cp formal/tla/TaskLifecycle.tla "$dir"
+  sed "$edit" formal/tla/TaskLifecycle.cfg >"$dir/TaskLifecycle.cfg"
+  (cd "$dir" && tlc -workers 1 -metadir "$dir/meta" -config TaskLifecycle.cfg TaskLifecycle.tla) \
+    >"$dir/out" 2>&1 || true
+  if ! grep -qF "$expect" "$dir/out"; then
+    echo "FAIL: tlc $name: expected '$expect'"
+    tail -n 30 "$dir/out"
+    return 1
+  fi
+  echo "tlc $name: $expect ($(grep -oE '[0-9,]+ distinct states found' "$dir/out" | tail -n 1))"
+}
+violated() { model "$1" "Invariant $2 is violated" "$3"; }
+safe_model() {
+  local name
+  for name in TypeOK SuccessGate NoDuplicateEffect ExclusiveLease KeysUnique NoStaleFinalize TerminalStable; do
+    grep -qw "$name" formal/tla/TaskLifecycle.cfg || { echo "FAIL: $name is not checked"; return 1; }
+  done
+  model safe 'Model checking completed. No error has been found.' ''
+  # A model that reaches almost nothing would pass vacuously.
+  local states
+  states=$(grep -oE '[0-9]+ distinct states found' "$tmp/safe/out" | tail -n 1 | cut -d' ' -f1)
+  [[ ${states:-0} -gt 100000 ]] || { echo "FAIL: only ${states:-0} states"; return 1; }
+}
+# Seeded bugs: the invariants must be able to fail.
+seeded_bugs() {
+  violated blind-replay NoDuplicateEffect 's/BlindReplay = FALSE/BlindReplay = TRUE/'
+  violated no-fence NoStaleFinalize 's/NoFence = FALSE/NoFence = TRUE/'
+}
+# Reachability: these "never" claims must be false.
+reachability() {
+  violated reach-success NeverSucceeds 's/TypeOK/TypeOK NeverSucceeds/'
+  violated reach-cancel NeverCancelsMidEffect 's/TypeOK/TypeOK NeverCancelsMidEffect/'
+  violated reach-blocked NeverBlockedAfterEffect 's/TypeOK/TypeOK NeverBlockedAfterEffect/'
+}
+
+if [[ ${1:-} == lean ]]; then
+  lean_proofs "${2:?usage: formal [lean FILE]}"
+  exit
+fi
+
+# Run each part as a plain background job. Inside `if`, `||` or `&&` bash would
+# ignore `set -e`, and a failed check in the middle of a part would be lost.
+safe_model >"$tmp/safe.log" 2>&1 &
+jobs_=("safe:$!")
+{ lean_proofs formal/lean/TaskKernel.lean; seeded_bugs; reachability; } >"$tmp/rest.log" 2>&1 &
+jobs_+=("rest:$!")
+status=0
+for job in "${jobs_[@]}"; do
+  wait "${job#*:}" || status=1
+  cat "$tmp/${job%%:*}.log"
+done
+[[ $(cat "$tmp"/{safe,rest}.log | grep -cE '^(lean|tlc [a-z-]+):') -eq 7 ]] || { echo 'FAIL: not every formal check ran'; status=1; }
+exit "$status"

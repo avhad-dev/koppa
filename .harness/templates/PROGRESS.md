@@ -1,7 +1,7 @@
 # Active checkpoint
 Status: NOT_STARTED
 Milestone: Phase 0
-Substep: archive extraction / preflight
+Substep: preflight
 Base commit: unknown
 Active harness/model/effort: unknown
 Writer identity: unknown

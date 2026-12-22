@@ -1,33 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Effect",
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "id",
-    "attempt",
-    "replay",
-    "version"
-  ],
+  "required": ["version", "id", "attempt", "replay"],
   "properties": {
-    "id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "attempt": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "replay": {
-      "enum": [
-        "pure",
-        "read",
-        "idempotent",
-        "reconcile",
-        "uncertain"
-      ]
-    },
-    "version": {
-      "const": 1
-    }
+    "version": { "const": 1 },
+    "id": { "type": "string", "minLength": 1 },
+    "attempt": { "type": "integer", "minimum": 1 },
+    "replay": { "enum": ["pure", "read", "idempotent", "reconcilable", "uncertain"] },
+    "status": { "enum": ["open", "done", "unknown", "abandoned"] },
+    "tool": { "type": "string", "minLength": 1 }
   }
 }

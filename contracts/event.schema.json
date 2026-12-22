@@ -1,28 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Event",
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "task_id",
-    "seq",
-    "kind",
-    "version"
-  ],
+  "required": ["version", "task_id", "seq", "kind"],
   "properties": {
-    "task_id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "seq": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "kind": {
-      "type": "string",
-      "minLength": 1
-    },
-    "version": {
-      "const": 1
-    }
+    "version": { "const": 1 },
+    "task_id": { "type": "string", "minLength": 1 },
+    "seq": { "type": "integer", "minimum": 1 },
+    "kind": { "type": "string", "minLength": 1 },
+    "phase": { "type": "string", "minLength": 1 },
+    "attempt": { "type": "integer", "minimum": 0 },
+    "effect": { "type": ["integer", "null"], "minimum": 1 },
+    "reason": { "type": ["string", "null"] }
   }
 }

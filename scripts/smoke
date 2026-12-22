@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
+# M1 fixture smoke: a real artifact through the kernel, store and filesystem.
+# This is not the product path; M2 replaces it with the CLI.
 set -euo pipefail
-# Replace with real integration smoke at M1/M2 per SPEC; never pretend seed is product.
-echo 'BLOCKED: end-to-end product smoke not implemented' >&2
-exit 1
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cargo build -q --locked --offline -p koppa-runtime --all-features --example fixture
+# Assign first: this waits for the fixture and keeps its exit status.
+result=$("${CARGO_TARGET_DIR:-target}/debug/examples/fixture" run "$tmp")
+read -r id phase <<<"$result"
+[[ $phase == succeeded ]]
+[[ $(cat "$tmp/$id/artifact.txt") == 'hello koppa' ]]
+[[ $(sqlite3 "$tmp/state.sqlite" 'SELECT group_concat(kind) FROM events') == submit,start,propose,observe,verify,accept ]]
+echo "smoke (M1 fixture): $id $phase"

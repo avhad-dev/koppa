@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Compare the Rust kernel with the executable Lean model: every bounded
+# (state, command) pair, and 2000 generated traces of 40 commands.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cargo build -q --locked --offline -p koppa-domain --example conformance
+rust=${CARGO_TARGET_DIR:-target}/debug/examples/conformance
+# `lean --run` also prints the file's axiom report; drop those lines.
+model() { lean --run formal/lean/TaskKernel.lean "$1" | sed "/^'Koppa\\..* depends on axioms/d"; }
+
+"$rust" traces 2000 >"$tmp/traces.rust"
+model exhaustive >"$tmp/all.lean" &
+pid=$!
+"$rust" exhaustive >"$tmp/all.rust"
+model traces <"$tmp/traces.rust" >"$tmp/traces.lean"
+wait "$pid"
+
+for kind in all traces; do
+  cmp "$tmp/$kind.rust" "$tmp/$kind.lean" || { echo "FAIL: $kind diverge"; exit 1; }
+done
+pairs=$(wc -l <"$tmp/all.rust")
+steps=$(grep -c '^cmd' "$tmp/traces.rust")
+[[ $pairs -gt 100000 && $steps -eq 80000 ]] || { echo "FAIL: too few cases"; exit 1; }
+for phase in blocked paused recovering verifying succeeded failed cancelled; do
+  grep -q "=> $phase " "$tmp/traces.rust" || { echo "FAIL: traces never reach $phase"; exit 1; }
+done
+# The comparison must notice a single changed decision.
+sed '777s/$/x/' "$tmp/all.rust" >"$tmp/mutated"
+if cmp -s "$tmp/mutated" "$tmp/all.lean"; then echo 'FAIL: divergence not detected'; exit 1; fi
+echo "conformance: $pairs pairs and $steps trace steps agree"

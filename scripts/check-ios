@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Host-independent checks of the iOS client. These do not compile Swift."""
+import json
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(__file__).resolve().parent.parent
+ios = root / "clients/ios"
+
+
+def struct_fields(source, name):
+    body = re.search(rf"struct {name}\b[^{{]*{{(.*?)\n}}", source, re.S)
+    if not body:
+        sys.exit(f"FAIL: struct {name} not found")
+    return {k: v for k, v in re.findall(r"^\s*let (\w+): (\S+)$", body[1], re.M)}
+
+
+def mismatches(fields, schema):
+    """Every schema property must exist, and optional ones must be Optional."""
+    properties, required = set(schema["properties"]), set(schema["required"])
+    bad = [f"key {k}" for k in properties ^ set(fields)]
+    return bad + [f"optionality of {k}" for k, t in fields.items() if t.endswith("?") == (k in required)]
+
+
+models = (ios / "Koppa/Models.swift").read_text()
+for name, contract in (("KoppaTask", "task"), ("TaskEvent", "event")):
+    schema = json.loads((root / f"contracts/{contract}.schema.json").read_text())
+    fields = struct_fields(models, name)
+    if bad := mismatches(fields, schema):
+        sys.exit(f"FAIL: {name} differs from {contract}.schema.json: {bad}")
+    if not mismatches({**fields, "extra": "Int"}, schema):
+        sys.exit("FAIL: the comparison cannot fail")
+
+project = (ios / "Koppa.xcodeproj/project.pbxproj").read_text()
+defined = re.findall(r"^\t\t([0-9A-F]{24})(?: /\*.*?\*/)? = \{", project, re.M)
+used = set(re.findall(r"\b[0-9A-F]{24}\b", project))
+if len(defined) != len(set(defined)) or used != set(defined):
+    sys.exit(f"FAIL: project object graph: {used ^ set(defined)}")
+if project.count("{") != project.count("}") or project.count("(") != project.count(")"):
+    sys.exit("FAIL: unbalanced project file")
+for folder in re.findall(r"PBXFileSystemSynchronizedRootGroup; path = (\w+);", project):
+    if not list((ios / folder).glob("*.swift")):
+        sys.exit(f"FAIL: {folder} has no sources")
+print("ios: wire types match the schemas, project graph is closed (not compiled)")

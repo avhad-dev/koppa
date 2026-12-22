@@ -2,9 +2,12 @@
 yanked = "deny"
 [licenses]
 allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Unicode-DFS-2016", "Zlib", "CC0-1.0"]
+unused-allowed-license = "allow"
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Unpublished workspace members refer to each other by path.
+allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
