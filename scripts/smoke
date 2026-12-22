@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end smoke of the real binary: submit, interrupt, resume, inspect, and
-# the authenticated HTTP API. Deterministic providers, no network beyond loopback.
+# End-to-end smoke of the real binary: submit, interrupt, resume, inspect, run a
+# sandboxed command, schedule, serve over HTTPS, back up and restore. Deterministic providers, no network beyond loopback.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-server=''
-trap '[[ -z $server ]] || kill "$server" 2>/dev/null; rm -rf "$tmp"' EXIT
+pids=()
+trap 'kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$tmp"' EXIT
 cargo build -q --locked --offline -p koppa-app --all-features
 koppa=${CARGO_TARGET_DIR:-target}/debug/koppa
 export KOPPA_STATE=$tmp/state
@@ -31,18 +31,58 @@ crashed=$("$koppa" --json list | jq -er 'select(.phase == "running").id')
 [[ $(field .phase "$("$koppa" --json resume "$crashed")") == succeeded ]] || fail 'resume'
 [[ $(field '.effects | length' "$("$koppa" --json inspect "$crashed")") == 1 ]] || fail 'duplicate effect'
 
-# 3. The HTTP API sees the same state and refuses strangers.
+# 3. A sandboxed command produces an accepted artifact. Killed midway, it
+#    blocks for the owner instead of running again.
+cat >"$tmp/command.json" <<'JSON'
+{"version": 1, "objective": "Run a command", "acceptance": ["file:log:equals:ran\n"],
+ "provider": {"kind": "script", "steps": [
+   {"version": 1, "call": {"tool": "run_command", "argv": ["sh", "-c", "echo ran >> log"]}},
+   {"version": 1, "finish": "done"}]}}
+JSON
+if [[ $(uname -s) == Linux ]]; then
+  rm "$tmp/parked"
+  KOPPA_PARK_AT=after_effect KOPPA_PARK_FILE=$tmp/parked "$koppa" submit "$tmp/command.json" --key command >/dev/null &
+  worker=$!
+  for _ in {1..500}; do [[ ! -e $tmp/parked ]] || break; sleep 0.01; done
+  kill -9 "$worker"
+  wait "$worker" 2>/dev/null || true
+  command=$("$koppa" --json list | jq -er 'select(.phase == "running").id')
+  blocked=$("$koppa" --json resume "$command") && fail 'an ambiguous command did not block'
+  [[ $(field .phase "$blocked") == blocked ]] || fail "$blocked"
+  # Acceptance requires exactly one line, so a replay would fail the task.
+  "$koppa" resolve "$command" applied >/dev/null || fail 'resolve'
+fi
+
+# 4. A schedule fires once per period.
+"$koppa" schedule nightly "$submission" --every 3600 --now 0 >/dev/null
+"$koppa" schedule nightly "$submission" --every 3600 --now 60 >/dev/null
+expected=$([[ $(uname -s) == Linux ]] && echo 4 || echo 3)
+[[ $("$koppa" list | wc -l) == "$expected" ]] || fail 'schedule'
+
+# 5. The API, over HTTPS with a throwaway authority, refuses strangers.
 "$koppa" serve --listen 127.0.0.1:0 >"$tmp/address" &
-server=$!
+pids+=($!)
 for _ in {1..500}; do [[ ! -s $tmp/address ]] || break; sleep 0.01; done
 url=$(awk '{print $3}' "$tmp/address")
 [[ $(curl -s -o /dev/null -w '%{http_code}' "$url/v1/tasks") == 401 ]] || fail 'unauthenticated access'
-tasks=$(curl -sf -H "Authorization: Bearer $(cat "$KOPPA_STATE/token")" "$url/v1/tasks")
-[[ $(field '[.[].phase] | unique | join(",")' "$tasks") == succeeded ]] || fail "http: $tasks"
+port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+XDG_DATA_HOME=$tmp XDG_CONFIG_HOME=$tmp KOPPA_HTTPS_PORT=$port KOPPA_UPSTREAM=${url#http://} \
+  caddy run --config deploy/Caddyfile --adapter caddyfile 2>"$tmp/caddy.log" &
+pids+=($!)
+ca=$tmp/caddy/pki/authorities/local/root.crt
+remote=("$koppa" --server "https://localhost:$port" --json)
+for _ in {1..100}; do "${remote[@]}" --ca "$ca" list >"$tmp/list" 2>/dev/null && break; sleep 0.1; done
+[[ $(jq -r .phase "$tmp/list" | sort -u) == succeeded ]] || fail 'https'
+"${remote[@]}" list 2>/dev/null && fail 'accepted an unknown certificate authority'
 
-# 4. Vault notes are linked and searchable.
+# 6. A backup restores to the same tasks.
+"$koppa" backup "$tmp/backup"
+"$koppa" --state "$tmp/restored" restore "$tmp/backup"
+cmp <("$koppa" --json list) <("$koppa" --state "$tmp/restored" --json list) || fail 'restore'
+
+# 7. Vault notes are linked and searchable.
 echo 'smoke body' | "$koppa" vault create first --title First
 echo 'second body' | "$koppa" vault create second --title Second --link first
 [[ $(field '.backlinks[0]' "$("$koppa" --json vault read first)") == second ]] || fail 'vault link'
 [[ $("$koppa" vault search smoke) == 'first  First' ]] || fail 'vault search'
-echo "smoke: $id succeeded, $crashed recovered, API and vault work"
+echo "smoke: $id succeeded, $crashed recovered, command, schedule, HTTPS, backup and vault work"

@@ -275,7 +275,326 @@ fn provider_without_a_sandbox_is_refused() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("provider_unavailable"));
+    let t: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        (&t["phase"], &t["reason"]),
+        (&json!("blocked"), &json!("provider_unavailable"))
+    );
+}
+
+fn command(argv: &[&str]) -> serde_json::Value {
+    call(json!({"tool": "run_command", "argv": argv}))
+}
+
+#[cfg(target_os = "linux")]
+mod commands {
+    use super::*;
+
+    #[test]
+    fn security_command_works_in_the_workspace_and_nowhere_else() {
+        let k = Koppa::new();
+        let outside = k.dir.path().join("outside");
+        std::fs::write(k.dir.path().join("secret"), "host-secret").unwrap();
+        let steal = format!(
+            "cat {0}/secret; echo x > {0}/outside; echo $KOPPA_STATE",
+            k.dir.path().display()
+        );
+        let t = k.submit(
+            "a",
+            &script(&[
+                command(&["sh", "-c", &steal]),
+                command(&["sh", "-c", "printf ok > artifact.txt"]),
+                finish(),
+            ]),
+            0,
+        );
+        assert!(!outside.exists());
+        let dump = std::process::Command::new("sqlite3")
+            .arg(k.state().join("state.sqlite"))
+            .arg("SELECT observation FROM actions")
+            .output()
+            .unwrap();
+        let dump = String::from_utf8(dump.stdout).unwrap();
+        assert!(
+            dump.contains("No such file") && !dump.contains("host-secret"),
+            "{dump}"
+        );
+        assert!(
+            !dump.contains(k.state().to_str().unwrap().rsplit('/').next().unwrap())
+                || !dump.contains("KOPPA")
+        );
+        let effects = &k.json(&["inspect", t["id"].as_str().unwrap()], 0)["effects"];
+        assert_eq!(
+            (&effects[0]["replay"], &effects[0]["status"]),
+            (&json!("uncertain"), &json!("done"))
+        );
+    }
+
+    #[test]
+    fn crash_during_a_command_blocks_and_never_replays_it() {
+        for (point, outcome, runs) in [
+            ("after_effect", "applied", 1),
+            ("before_effect", "not-applied", 1),
+            ("after_effect", "not-applied", 2),
+        ] {
+            let k = Koppa::new();
+            let append = command(&["sh", "-c", "echo run >> log; printf ok > artifact.txt"]);
+            let f = k.file("s.json", &script(&[append, finish()]));
+            kill(k.park(&["submit", &f], point));
+            let id = k.only();
+            let log = k.workspace(&id).join("log");
+            let count = || {
+                std::fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            };
+            let before = count();
+            let t = k.json(&["resume", &id], 3);
+            assert_eq!((&t["phase"], count()), (&json!("blocked"), before));
+            assert_eq!(k.run(&["resume", &id]).status.code(), Some(1));
+            assert_eq!(count(), before, "blindly replayed");
+            assert_eq!(k.json(&["resolve", &id, outcome], 0)["phase"], "succeeded");
+            assert_eq!(count(), runs, "{point} {outcome}");
+        }
+    }
+
+    #[test]
+    fn crash_of_koppa_kills_the_running_command() {
+        let k = Koppa::new();
+        let slow = command(&["sh", "-c", "touch started; sleep 1; touch survived"]);
+        let f = k.file("s.json", &script(&[slow, finish()]));
+        let mut child = k.command(&["submit", &f]).spawn().unwrap();
+        wait("the task", || !k.lines(&["list"], 0).is_empty());
+        let ws = k.workspace(&k.only());
+        wait("the command", || ws.join("started").exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!ws.join("survived").exists());
+    }
+
+    #[test]
+    fn cancel_stops_a_running_command_and_asks_about_it() {
+        let k = Koppa::new();
+        let slow = command(&["sh", "-c", "touch started; sleep 30; touch survived"]);
+        let f = k.file("s.json", &script(&[slow, finish()]));
+        let worker = k
+            .command(&["submit", &f])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait("the task", || !k.lines(&["list"], 0).is_empty());
+        let id = k.only();
+        let ws = k.workspace(&id);
+        wait("the command", || ws.join("started").exists());
+        let start = std::time::Instant::now();
+        assert_eq!(k.json(&["cancel", &id], 3)["phase"], "blocked");
+        assert!(start.elapsed().as_secs() < 8);
+        assert_eq!(worker.wait_with_output().unwrap().status.code(), Some(3));
+        assert_eq!(
+            k.json(&["resolve", &id, "not-applied"], 3)["phase"],
+            "cancelled",
+            "a cancelled task runs nothing"
+        );
+        assert!(!ws.join("survived").exists());
+    }
+
+    #[test]
+    fn limits_apply_to_commands_and_a_timeout_blocks() {
+        let k = Koppa::new();
+        let mut s = script(&[command(&["sleep", "20"]), finish()]);
+        s["limits"] = json!({"command_seconds": 1});
+        let t = k.submit("slow", &s, 3);
+        assert_eq!(
+            (&t["phase"], &t["reason"]),
+            (&json!("blocked"), &json!("effect_unknown"))
+        );
+        let big = command(&[
+            "sh",
+            "-c",
+            "head -c 3000000 /dev/zero > big; test -s big && printf ok > artifact.txt",
+        ]);
+        let mut s = script(&[big, finish()]);
+        s["limits"] = json!({"file_bytes": 1000});
+        let id = k.submit("big", &s, 0)["id"].as_str().unwrap().to_string();
+        assert_eq!(k.workspace(&id).join("big").metadata().unwrap().len(), 1000);
+    }
+
+    #[test]
+    fn security_command_without_a_sandbox_blocks_before_running() {
+        let k = Koppa::new();
+        let f = k.file(
+            "s.json",
+            &script(&[command(&["sh", "-c", "printf ok > artifact.txt"]), finish()]),
+        );
+        let o = k
+            .command(&["submit", &f, "--json"])
+            .env("KOPPA_BWRAP", "/nonexistent")
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(3));
+        let id = k.only();
+        let view = k.json(&["inspect", &id], 0);
+        assert_eq!(
+            (&view["task"]["phase"], &view["task"]["reason"]),
+            (&json!("blocked"), &json!("sandbox_unavailable"))
+        );
+        assert!(view["effects"].as_array().unwrap().is_empty());
+        assert!(!k.workspace(&id).join("artifact.txt").exists());
+        k.json(&["resume", &id], 0);
+    }
+}
+
+#[test]
+fn replay_schedule_runs_once_per_period() {
+    let k = Koppa::new();
+    let f = k.file("s.json", &happy());
+    let fire = |now: &str| {
+        k.json(
+            &["schedule", "nightly", &f, "--every", "3600", "--now", now],
+            0,
+        )["id"]
+            .clone()
+    };
+    let first = fire("7200");
+    assert_eq!(fire("7201"), first);
+    assert_eq!(fire("10799"), first);
+    assert_ne!(fire("10800"), first);
+    assert_eq!(k.lines(&["list"], 0).len(), 2);
+    let other = k.file("other.json", &script(&[finish()]));
+    let changed = [
+        "schedule", "nightly", &other, "--every", "3600", "--now", "7200",
+    ];
+    assert_eq!(
+        k.run(&changed).status.code(),
+        Some(1),
+        "an occurrence cannot change its payload"
+    );
+    assert_eq!(
+        k.run(&["submit", &f, "--key", "schedule:nightly:3600:7200"])
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        k.run(&["schedule", "nightly", &f, "--every", "0"])
+            .status
+            .code(),
+        Some(1)
+    );
+    // Racing timers still produce one task.
+    let racers: Vec<_> = (0..6)
+        .map(|_| {
+            k.command(&["schedule", "race", &f, "--every", "60", "--now", "0"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for r in racers {
+        assert!(r.wait_with_output().unwrap().status.success());
+    }
+    assert_eq!(k.lines(&["list"], 0).len(), 3);
+}
+
+#[test]
+fn integrity_backup_restores_tasks_and_notes_elsewhere() {
+    let k = Koppa::new();
+    let id = k.submit("a", &happy(), 0)["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let f = k.file("s.json", &happy());
+    kill(k.park(&["submit", &f, "--key", "b"], "before_effect"));
+    let interrupted = k.lines(&["list"], 0)[1]["id"].as_str().unwrap().to_string();
+    let mut note = k
+        .command(&["vault", "create", "n", "--title", "N"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(note.stdin.take());
+    note.wait().unwrap();
+    // A note may be kept elsewhere; one that leads nowhere is not left out silently.
+    let elsewhere = k.file("elsewhere.md", &json!(null));
+    std::fs::copy(k.state().join("vault/n.md"), &elsewhere).unwrap();
+    let link = |to: &str, name: &str| {
+        std::os::unix::fs::symlink(to, k.state().join("vault").join(name)).unwrap();
+    };
+    link(&elsewhere, "far.md");
+    link("nowhere", "lost.md");
+    let partial = k.dir.path().join("partial");
+    let o = k.run(&["backup", partial.to_str().unwrap()]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("lost.md"));
+    std::fs::remove_file(k.state().join("vault/lost.md")).unwrap();
+    // The lock Emacs keeps beside a file being edited.
+    link("someone@host.1:1", ".#n.md");
+    let (vault, aside) = (k.state().join("vault"), k.state().join("aside"));
+    std::fs::rename(&vault, &aside).unwrap();
+    std::os::unix::fs::symlink("unmounted", &vault).unwrap();
+    let unmounted = k.dir.path().join("unmounted");
+    let o = k.run(&["backup", unmounted.to_str().unwrap()]);
+    assert!(!o.status.success(), "the vault's own symlink leads nowhere");
+    std::fs::remove_file(&vault).unwrap();
+    std::fs::rename(&aside, &vault).unwrap();
+    let dest = k.dir.path().join("backup");
+    let dest = dest.to_str().unwrap();
+    assert!(k.run(&["backup", dest]).status.success());
+    assert!(
+        !k.run(&["backup", dest]).status.success(),
+        "backups are never overwritten"
+    );
+    assert!(
+        !k.run(&["restore", dest]).status.success(),
+        "live state is never overwritten"
+    );
+
+    let r = Koppa::new();
+    assert!(r.run(&["restore", dest]).status.success());
+    assert_eq!(r.lines(&["list"], 0), k.lines(&["list"], 0));
+    assert_eq!(r.lines(&["events", &id], 0), k.lines(&["events", &id], 0));
+    assert_eq!(r.json(&["vault", "read", "n"], 0)["title"], "N");
+    assert_eq!(r.json(&["vault", "read", "far"], 0)["title"], "N");
+    assert_eq!(
+        r.submit("a", &happy(), 0)["id"],
+        id.as_str(),
+        "keys survive"
+    );
+    // Workspaces are not backed up, so interrupted work must not pretend.
+    assert_eq!(r.json(&["resume", &interrupted], 3)["phase"], "blocked");
+
+    // Shells complete directories with a slash.
+    let slash = Koppa::new();
+    let state = format!("{}/", slash.state().display());
+    assert!(k
+        .run(&["--state", &state, "restore", dest])
+        .status
+        .success());
+    assert_eq!(slash.lines(&["list"], 0), k.lines(&["list"], 0));
+
+    let refused = |source: &str, why: &str| {
+        let d = Koppa::new();
+        let o = d.run(&["restore", source]);
+        let error = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && error.contains(why), "{error}");
+        assert!(
+            !d.state().exists(),
+            "a refused restore leaves nothing behind"
+        );
+    };
+    let database = k.dir.path().join("backup/state.sqlite");
+    let intact = std::fs::read(&database).unwrap();
+    let mut bytes = intact.clone();
+    bytes[4096..].iter_mut().step_by(5).for_each(|b| *b ^= 0x33);
+    std::fs::write(&database, bytes).unwrap();
+    refused(dest, "malformed");
+    // Only the check can notice this one: SQLite would open it as a new database.
+    std::fs::write(&database, b"").unwrap();
+    refused(dest, "schema version 0");
+    // A copied state directory whose log still holds the latest work.
+    std::fs::write(&database, intact).unwrap();
+    std::fs::write(k.dir.path().join("backup/state.sqlite-wal"), "work").unwrap();
+    refused(dest, "not a backup");
 }
 
 #[test]
@@ -438,13 +757,74 @@ fn resume_waits_for_a_worker_that_was_told_to_stop() {
     k.json(&["pause", id], 0);
     let lock = std::fs::File::create(k.state().join("locks").join(id)).unwrap();
     lock.lock().unwrap();
-    let resume = k
+    // Asked twice: one of them resumes, the other is then outdated.
+    let resume = || {
+        k.command(&["resume", id])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut both = [resume(), resume()];
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(k.phase(id), "paused");
+    drop(lock);
+    for r in &mut both {
+        r.wait().unwrap();
+    }
+    assert_eq!(k.phase(id), "succeeded");
+    assert_eq!(k.kinds(id).iter().filter(|e| *e == "resume").count(), 1);
+}
+
+#[test]
+fn crash_of_a_scheduled_run_is_picked_up_by_the_next_call() {
+    let k = Koppa::new();
+    let f = k.file("s.json", &happy());
+    let first = [
+        "schedule", "nightly", &f, "--every", "3600", "--now", "7200",
+    ];
+    let worker = k.park(&first, "after_effect");
+    // Someone is on it: nothing to do.
+    assert_eq!(k.json(&first, 0)["phase"], "running");
+    kill(worker);
+    let t = k.json(&first, 0);
+    assert_eq!(
+        (&t["phase"], &t["attempt"]),
+        (&json!("succeeded"), &json!(2))
+    );
+    assert_eq!(
+        k.json(&["inspect", &k.only()], 0)["effects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_waiting_resume_does_not_undo_a_later_pause() {
+    let k = Koppa::new();
+    let f = k.file("s.json", &happy());
+    let t = k.json(&["submit", &f, "--queue"], 0);
+    let id = t["id"].as_str().unwrap();
+    k.json(&["pause", id], 0);
+    let lock = std::fs::File::create(k.state().join("locks").join(id)).unwrap();
+    lock.lock().unwrap();
+    let late = k
         .command(&["resume", id])
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(300));
-    assert_eq!(k.phase(id), "paused");
+    // Meanwhile the task runs and is paused once more.
+    let sql = "UPDATE tasks SET attempt = attempt + 1";
+    let db = k.state().join("state.sqlite");
+    assert!(std::process::Command::new("sqlite3")
+        .arg(db)
+        .arg(sql)
+        .status()
+        .unwrap()
+        .success());
     drop(lock);
-    assert!(resume.wait_with_output().unwrap().status.success());
+    assert_eq!(late.wait_with_output().unwrap().status.code(), Some(3));
+    assert_eq!(k.phase(id), "paused");
 }

@@ -32,6 +32,13 @@ for name, contract in (("KoppaTask", "task"), ("TaskEvent", "event")):
     if not mismatches({**fields, "extra": "Int"}, schema):
         sys.exit("FAIL: the comparison cannot fail")
 
+# Every route the client calls must exist in the server.
+client = (ios / "Koppa/APIClient.swift").read_text() + (ios / "Koppa/TaskViews.swift").read_text()
+server = (root / "crates/app/src/server.rs").read_text()
+actions = re.findall(r'act\("(\w+)"\)', client)
+if len(actions) < 2 or not all(f'"/v1/tasks/{{id}}/{a}"' in server for a in actions + ["events"]):
+    sys.exit(f"FAIL: client actions {actions} do not match the server routes")
+
 project = (ios / "Koppa.xcodeproj/project.pbxproj").read_text()
 defined = re.findall(r"^\t\t([0-9A-F]{24})(?: /\*.*?\*/)? = \{", project, re.M)
 used = set(re.findall(r"\b[0-9A-F]{24}\b", project))

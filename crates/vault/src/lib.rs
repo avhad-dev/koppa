@@ -54,7 +54,12 @@ fn scalar(s: &str) -> Option<String> {
         let (mut text, mut chars) = (String::new(), rest.char_indices());
         while let Some((i, c)) = chars.next() {
             if rest[i..].starts_with(escape) {
-                text.push(chars.next()?.1);
+                // Only escaped quotes and backslashes; the rest is not ours.
+                let next = chars.next()?.1;
+                if next != quote && next != '\\' {
+                    return None;
+                }
+                text.push(next);
             } else if c == quote {
                 let after = &rest[i + 1..];
                 let comment =
@@ -80,14 +85,17 @@ fn scalar(s: &str) -> Option<String> {
 
 /// Write a scalar so that `scalar`, and YAML, read back the same text.
 fn quote(s: &str) -> String {
+    // Bare, YAML would not take these for text.
+    let special = ["true", "false", "null", "yes", "no", "on", "off", "y", "n"];
+    let special = special.contains(&s.to_lowercase().as_str());
     let plain = |c: char| c.is_alphanumeric() || "_-./@+() ".contains(c);
-    let word = s.chars().next().is_some_and(char::is_alphanumeric) && !s.ends_with(' ');
+    let word = s.chars().next().is_some_and(char::is_alphabetic) && !s.ends_with(' ');
     // `project:x` is plain, `a: b` and a final colon are not.
     let parts: Vec<_> = s.split(':').collect();
     let colons = parts[1..]
         .iter()
         .all(|p| p.starts_with(char::is_alphanumeric));
-    if word && colons && parts.iter().all(|p| p.chars().all(plain)) {
+    if !special && word && colons && parts.iter().all(|p| p.chars().all(plain)) {
         s.into()
     } else {
         format!("'{}'", s.replace('\'', "''"))
@@ -123,6 +131,11 @@ impl Meta {
                     let more = lines[i + 1..end].iter();
                     let more = more.take_while(|l| split_key(l).is_none());
                     meta.links_at = i..i + 1 + more.count();
+                    // Cut the comment first: it may contain commas.
+                    let comment = value.match_indices('#').map(|(i, _)| i);
+                    let mut comment =
+                        comment.filter(|i| value[..*i].ends_with(char::is_whitespace));
+                    let value = &value[..comment.next().unwrap_or(value.len())];
                     let list = value.trim().trim_start_matches('[');
                     let list = list.split(']').next().unwrap_or_default();
                     let below = lines[i + 1..meta.links_at.end].iter();
@@ -197,6 +210,19 @@ fn with_link(text: &str, to: &str) -> Option<String> {
     let links = |k: &str| k.trim_matches(['\'', '"']) == "links";
     match keys.filter(|(k, _)| links(k)).count() {
         0 => {
+            // Such as `? links` or `&anchor links:`, and a block that ends early.
+            let unsure = |l: &&&str| {
+                let key = l.split(':').next().unwrap_or_default().trim_end();
+                key.starts_with(['?', '!', '&', '*'])
+                    || key.starts_with("<<")
+                    || key == "..."
+                    // An escape can spell any key.
+                    || key.starts_with('"') && key.contains('\\')
+                    || !key.starts_with(['#', ' ', '\t']) && key.contains("links")
+            };
+            if lines[1..meta.end].iter().any(|l| unsure(&l)) {
+                return None;
+            }
             let eol = if lines[meta.end - 1].ends_with("\r\n") {
                 "\r\n"
             } else {
@@ -248,7 +274,9 @@ fn with_link(text: &str, to: &str) -> Option<String> {
                 Some(Some("")) => format!("links: [{to}]{end}"),
                 Some(Some(list)) if ids(list) => format!("links: [{list}, {to}]{end}"),
                 // A quoted scalar cannot simply be continued.
-                None if ids(value) && !value.contains(['\'', '"']) => format!("{line}, {to}{end}"),
+                None if value != "null" && ids(value) && !value.contains(['\'', '"']) => {
+                    format!("{line}, {to}{end}")
+                }
                 _ => return None,
             };
         }
@@ -308,6 +336,9 @@ impl Vault {
             .truncate(true)
             .mode(0o600)
             .open(&tmp)?;
+        if let Ok(old) = std::fs::metadata(&path) {
+            f.set_permissions(old.permissions())?;
+        }
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, &path)?;
@@ -336,7 +367,8 @@ impl Vault {
             ));
         }
         let _lock = self.lock()?;
-        if self.path(&note.id).exists() {
+        // Not `exists`, which is false for a dangling symlink.
+        if self.path(&note.id).symlink_metadata().is_ok() {
             return Err(Error::new(ErrorKind::AlreadyExists, "note already exists").into());
         }
         for target in &note.links {
@@ -502,6 +534,7 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn note(id: &str, scope: &str, title: &str, body: &str) -> Note {
         Note {
@@ -658,6 +691,16 @@ mod tests {
             ("links: &x old\n", false),
             ("links: old\nlinks: old\n", false),
             ("\"links\": [old]\n", false),
+            ("links: null\n", false),
+            ("links: old # because, new\n", false),
+            ("? links\n: old\n", false),
+            ("!!str links: old\n", false),
+            ("&a links: old\n", false),
+            ("...\n", false),
+            ("!<tag:yaml.org,2002:str> links: old\n", false),
+            ("&a:b links: old\n", false),
+            ("\"\\x6cinks\": old\n", false),
+            ("<<: {links: [old]}\n", false),
         ] {
             let text = format!("---\nscope: global\nsource: owner\n{links}tags: x\n---\nbody\n");
             std::fs::write(dir.path().join("hand.md"), &text).unwrap();
@@ -700,6 +743,11 @@ mod tests {
             "ϟ",
             "'",
             "a, b",
+            "true",
+            "No",
+            "2026-01-01",
+            "1e3",
+            "\\t",
         ];
         for (i, value) in odd.iter().enumerate() {
             let mut n = note(
@@ -736,6 +784,13 @@ mod tests {
         assert!(std::fs::read_to_string(&outside)
             .unwrap()
             .contains("links: b"));
+        // The owner's file mode stays, and a dangling symlink is not free.
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o444)).unwrap();
+        v.create(&note("c", "global", "C", "")).unwrap();
+        v.link("a", "c").unwrap();
+        assert_eq!(outside.metadata().unwrap().mode() & 0o777, 0o444);
+        std::os::unix::fs::symlink("nowhere", v.path("d")).unwrap();
+        assert!(v.create(&note("d", "global", "D", "")).is_err());
     }
 
     #[test]
@@ -753,8 +808,18 @@ mod tests {
         let problems = v.problems().unwrap();
         assert_eq!(problems.len(), 2);
         assert!(problems[1].contains("readme: missing metadata"));
+        // A note that becomes readable is picked up without any other change.
+        std::fs::set_permissions(path("good.md"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(v.search("alpha", None).unwrap().is_empty());
+        std::fs::set_permissions(path("good.md"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(v.search("alpha", None).unwrap().len(), 1);
         // Private, including the directory created on the way.
-        for (p, mode) in [("a", 0o700), ("a/vault", 0o700), ("a/vault/good.md", 0o600)] {
+        for (p, mode) in [
+            ("a", 0o700),
+            ("a/vault", 0o700),
+            ("a/vault/good.md", 0o600),
+            ("a/vault/.index.sqlite", 0o600),
+        ] {
             let m = std::fs::metadata(dir.path().join(p)).unwrap().mode();
             assert_eq!(m & 0o777, mode, "{p}");
         }

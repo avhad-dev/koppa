@@ -9,8 +9,9 @@ Every external crate the workspace names directly, and why. Gate 1 fails if this
 | `close_fds` | runtime | Marks inherited descriptors close-on-exec before a sandboxed command starts. The standard library cannot do this safely. |
 | `futures-util` | app | Turns the event cursor into the stream type axum needs. Already a dependency of axum. |
 | `proptest` | domain (tests) | Generated command traces for gate 5. |
+| `reqwest` | app | HTTPS client for `koppa --server`, trusting only a given certificate authority. Uses rustls. |
 | `rusqlite` | runtime, vault | Authoritative state and the derived vault index. Links the SQLite from the Nix shell. |
-| `rustix` | runtime | Safe `openat` with `O_NOFOLLOW`, needed for symlink-proof workspace access. |
+| `rustix` | runtime | Safe `openat` with `O_NOFOLLOW` for symlink-proof workspace access, and resource limits for commands. |
 | `serde` | runtime | Strict parsing of submissions. |
 | `serde_json` | harness, runtime, app | Proposals, observations and wire records. |
 | `sha2` | runtime | Payload identity, content reconciliation and token comparison. |

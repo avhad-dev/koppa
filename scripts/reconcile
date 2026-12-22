@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# After an interruption, say how the repository relates to an evaluated
+# candidate tree. Read-only: it never commits, resets or stages anything.
+#
+# usage: reconcile CANDIDATE_TREE [REPOSITORY]
+#   pending    the candidate is staged unchanged: write the report and commit
+#   reported   the candidate plus its report is staged: only the commit is missing
+#   committed  a commit already holds the candidate: do not commit it again
+#   stale      the staged content differs: its evidence no longer applies
+set -euo pipefail
+candidate=${1:?usage: reconcile CANDIDATE_TREE [REPOSITORY]}
+cd "${2:-$(dirname "$0")/..}"
+[[ $(git cat-file -t "$candidate" 2>/dev/null) == tree ]] || { echo stale; exit 0; }
+
+# Whether tree $1 is the candidate apart from verification reports.
+matches() {
+  local changed
+  changed=$(git diff-tree -r --name-only "$candidate" "$1") || return 1
+  # Not a pipe: grep stops early, and a long list would then look like a match.
+  [[ -z $changed ]] || ! grep -qvE '^docs/verification/M[0-9]+\.md$' <<<"$changed"
+}
+for commit in $(git rev-list -n 50 HEAD); do
+  if matches "$commit^{tree}" && [[ $commit != "$(git rev-list --max-parents=0 HEAD)" ]]; then
+    echo committed
+    exit 0
+  fi
+done
+staged=$(git write-tree)
+if [[ $staged == "$candidate" ]]; then
+  state=pending
+elif matches "$staged"; then
+  state=reported
+else
+  state=stale
+fi
+# Unstaged edits would not be committed, but they mean work went on.
+git diff --quiet || state=stale
+echo "$state"

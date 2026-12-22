@@ -91,16 +91,17 @@ impl Koppa {
             .collect()
     }
     /// Start koppa and return once it is parked at `checkpoint`.
-    pub fn park(&self, args: &[&str], checkpoint: &str) -> Child {
+    pub fn park(&self, args: &[&str], checkpoint: &str) -> Parked {
         let marker = self.dir.path().join("marker");
         let _ = std::fs::remove_file(&marker);
-        let child = self
-            .command(args)
-            .env("KOPPA_PARK_AT", checkpoint)
-            .env("KOPPA_PARK_FILE", &marker)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = Parked(
+            self.command(args)
+                .env("KOPPA_PARK_AT", checkpoint)
+                .env("KOPPA_PARK_FILE", &marker)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         wait("the checkpoint", || marker.exists());
         child
     }
@@ -118,7 +119,14 @@ pub fn wait(what: &str, ready: impl Fn() -> bool) {
     }
 }
 
-pub fn kill(mut child: Child) {
-    child.kill().unwrap();
-    child.wait().unwrap();
+/// Killed at the latest when the test ends, also when it fails.
+pub struct Parked(Child);
+impl Drop for Parked {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+pub fn kill(parked: Parked) {
+    drop(parked);
 }

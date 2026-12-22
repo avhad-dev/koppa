@@ -15,4 +15,3 @@
 
 ## Known limits
 - An external provider can see host path names, though not their contents, through its own `/proc`.
-- Memory and process counts of a provider are not limited yet. That arrives with commands in M3.

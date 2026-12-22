@@ -2,25 +2,32 @@ import SwiftUI
 
 @main
 struct KoppaApp: App {
-    @AppStorage("server") private var server = "https://localhost:8443"
-    /// Held in memory only; the owner pastes it once per launch.
-    @State private var token = ""
+    @State private var client: APIClient?
 
     var body: some Scene {
         WindowGroup {
-            if let base = URL(string: server), !token.isEmpty {
-                TaskListView(client: APIClient(base: base, token: token))
+            if let client {
+                TaskListView(client: client)
             } else {
-                ConnectView(server: server) { server = $0; token = $1 }
+                ConnectView { client = $0 }
             }
         }
     }
 }
 
+/// The token is kept in memory only, so it is entered once per launch.
 struct ConnectView: View {
-    @State var server: String
+    @AppStorage("server") private var server = "https://localhost:8443"
+    @AppStorage("authority") private var authority = ""
     @State private var token = ""
-    let connect: (String, String) -> Void
+    let connect: (APIClient) -> Void
+
+    private var client: APIClient? {
+        guard let base = URL(string: server), base.scheme == "https", !token.isEmpty,
+              let trust = LocalTrust(pem: authority) else { return nil }
+        let session = URLSession(configuration: .ephemeral, delegate: trust, delegateQueue: nil)
+        return APIClient(base: base, token: token, session: session)
+    }
 
     var body: some View {
         Form {
@@ -28,7 +35,10 @@ struct ConnectView: View {
                 .textInputAutocapitalization(.never)
                 .keyboardType(.URL)
             SecureField("Owner token", text: $token)
-            Button("Connect") { connect(server, token) }.disabled(token.isEmpty)
+            Section("Certificate authority (PEM)") {
+                TextEditor(text: $authority).font(.footnote.monospaced()).frame(minHeight: 120)
+            }
+            Button("Connect") { client.map(connect) }.disabled(client == nil)
         }
     }
 }

@@ -2,11 +2,13 @@
 //! task, asks the kernel, and writes state, event and effect intent together.
 use crate::sha256_hex;
 use koppa_domain::{decide, Class, Command, Decision, Finding, Phase, Rejection, Task};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{
+    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior,
+};
 use serde_json::{json, Value};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: i64 = 1;
 const SCHEMA: &str = "
@@ -73,6 +75,10 @@ pub enum Note<'a> {
         observation: &'a Value,
     },
     Observation(&'a Value),
+    Unknown {
+        observation: &'a Value,
+        reason: &'static str,
+    },
     Reason(&'static str),
 }
 
@@ -203,7 +209,16 @@ impl Store {
         create_private(path, false)?;
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(10))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // SQLite does not apply the busy timeout to this switch, so two first
+        // uses at the same moment would fail each other.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(e) = conn.pragma_update(None, "journal_mode", "WAL") {
+            let busy = e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+            if !busy || Instant::now() > deadline {
+                return Err(e.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -305,7 +320,7 @@ impl Store {
         }
 
         let reason = match note {
-            Note::Reason(r) => Some(r),
+            Note::Reason(r) | Note::Unknown { reason: r, .. } => Some(r),
             _ => None,
         };
         tx.prepare_cached(
@@ -383,7 +398,7 @@ impl Store {
                 (None, _) => "done",
             };
             let observation = match note {
-                Note::Observation(v) => Some(v.to_string()),
+                Note::Observation(v) | Note::Unknown { observation: v, .. } => Some(v.to_string()),
                 _ => None,
             };
             tx.prepare_cached(
@@ -501,10 +516,16 @@ impl Store {
         let check: String = conn.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let orphans: bool = conn.prepare("PRAGMA foreign_key_check")?.exists([])?;
-        if check != "ok" || version != SCHEMA_VERSION || orphans {
-            return Err(StoreError::Corrupt(format!("integrity check: {check}")));
-        }
-        Ok(())
+        let problem = if check != "ok" {
+            check
+        } else if version != SCHEMA_VERSION {
+            format!("schema version {version} instead of {SCHEMA_VERSION}")
+        } else if orphans {
+            "rows without their task".into()
+        } else {
+            return Ok(());
+        };
+        Err(StoreError::Corrupt(problem))
     }
 }
 

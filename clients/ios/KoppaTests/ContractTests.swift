@@ -21,6 +21,19 @@ final class ContractTests: XCTestCase {
         XCTAssertThrowsError(try APIClient.check(future.version))
     }
 
+    func testParsesEventStreamLines() throws {
+        let json = String(decoding: try fixture("valid/event.json"), as: UTF8.self).trimmingCharacters(in: .newlines)
+        XCTAssertEqual(try APIClient.event("data: \(json)")?.seq, 3)
+        XCTAssertNil(try APIClient.event("id: 3"))
+        XCTAssertNil(try APIClient.event(""))
+        XCTAssertThrowsError(try APIClient.event("data: {}"))
+    }
+
+    func testRefusesInvalidAuthorities() {
+        XCTAssertNil(LocalTrust(pem: ""))
+        XCTAssertNil(LocalTrust(pem: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"))
+    }
+
     func testRequestsAreAuthenticated() throws {
         let client = APIClient(base: try XCTUnwrap(URL(string: "https://localhost:1")), token: "t")
         let request = client.request("v1/tasks")

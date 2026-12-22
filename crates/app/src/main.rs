@@ -1,11 +1,13 @@
 //! `koppa`: command line and local server over one runtime.
 #![forbid(unsafe_code)]
 
+mod remote;
 mod server;
 
 use clap::{Parser, Subcommand};
 use koppa_runtime::engine::{Engine, EngineError, Entry};
 use koppa_runtime::store::TaskRow;
+use koppa_runtime::{backup, confine};
 use koppa_vault::{Note, Vault};
 use serde_json::{json, Value};
 use std::error::Error;
@@ -13,6 +15,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -26,6 +29,16 @@ struct Cli {
     /// State directory [default: $XDG_STATE_HOME/koppa or ~/.local/state/koppa]
     #[arg(long, env = "KOPPA_STATE", global = true)]
     state: Option<PathBuf>,
+    /// Use a running server instead of local state, e.g. https://localhost:8443.
+    /// Works with submit, list, inspect, events, resume and cancel.
+    #[arg(long, global = true)]
+    server: Option<String>,
+    /// PEM file with the only certificate authority to trust for --server
+    #[arg(long, global = true, requires = "server")]
+    ca: Option<PathBuf>,
+    /// File with the owner token for --server [default: <state>/token]
+    #[arg(long, global = true, requires = "server")]
+    token_file: Option<PathBuf>,
     /// Print JSON instead of text
     #[arg(long, global = true)]
     json: bool,
@@ -69,6 +82,23 @@ enum Cmd {
         #[arg(value_parser = ["applied", "not-applied"])]
         outcome: String,
     },
+    /// Run a submission once per period, however often this is called.
+    /// Meant for cron or a systemd timer.
+    Schedule {
+        /// Names the schedule; together with the period it identifies one task
+        name: String,
+        file: PathBuf,
+        /// Period length in seconds
+        #[arg(long)]
+        every: u64,
+        /// Unix time to use instead of the clock
+        #[arg(long)]
+        now: Option<u64>,
+    },
+    /// Copy tasks, events and notes to a new directory
+    Backup { dest: PathBuf },
+    /// Create the state directory from a backup; it must not exist yet
+    Restore { source: PathBuf },
     /// Serve the authenticated HTTP API on a loopback address
     Serve {
         #[arg(long, default_value = "127.0.0.1:7433")]
@@ -151,6 +181,11 @@ fn line(t: &TaskRow) -> String {
 }
 
 fn main() -> ExitCode {
+    // Inside the sandbox this binary only limits itself and becomes the command.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == confine::SUBCOMMAND) {
+        return ExitCode::from(confine::main(&args[1..]) as u8);
+    }
     match run(Cli::parse()) {
         Ok(code) => code,
         Err(e) => {
@@ -162,10 +197,19 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let state = state_dir(cli.state)?;
+    if let Some(server) = &cli.server {
+        let token = cli.token_file.unwrap_or_else(|| state.join("token"));
+        let remote = remote::Remote::new(server, cli.ca.as_deref(), &token)?;
+        return over_http(cli.command, &remote, cli.json);
+    }
     if let Cmd::Vault(cmd) = cli.command {
         return vault(cmd, &Vault::open(&state.join("vault"))?, cli.json);
     }
-    let engine = Engine::open(&state)?;
+    if let Cmd::Restore { source } = &cli.command {
+        backup::restore(source, &state)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let engine = Engine::open(&state, std::env::current_exe()?)?;
     // Commands that act on one task print it and report success or not.
     let outcome = |t: TaskRow, ok: bool| {
         println!(
@@ -177,6 +221,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         );
         Ok(ExitCode::from(if ok { 0 } else { 3 }))
+    };
+    // A request that has to wait must not act on a later state of the task.
+    let as_seen = |id: &str, entry| {
+        let seen = engine.store()?.task(id)?.state;
+        engine.drive_if_idle(id, entry, seen)
     };
     let succeeded = |t: &TaskRow| t.state.phase.name() == "succeeded";
     match cli.command {
@@ -261,7 +310,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Cmd::Resume { id } => {
-            let t = engine.drive_if_idle(&id, Entry::Resume)?;
+            let t = as_seen(&id, Entry::Resume)?;
             let ok = succeeded(&t);
             outcome(t, ok)
         }
@@ -276,12 +325,102 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Resolve { id, outcome: said } => {
             let applied = said == "applied";
-            let t = engine.drive_if_idle(&id, Entry::Resolve { applied })?;
+            let t = as_seen(&id, Entry::Resolve { applied })?;
             let ok = succeeded(&t);
             outcome(t, ok)
         }
+        Cmd::Schedule {
+            name,
+            file,
+            every,
+            now,
+        } => {
+            let clock = || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+            };
+            let now = now.map_or_else(clock, Ok)?;
+            let submission = serde_json::from_str(&read_input(&file)?)?;
+            let (id, _) = engine.submit_occurrence(&name, every, now, &submission)?;
+            // Also continues an earlier call for this period that was interrupted.
+            match as_seen(&id, Entry::Continue) {
+                Err(EngineError::Busy) => outcome(engine.store()?.task(&id)?, true),
+                other => {
+                    let t = other?;
+                    let ok = succeeded(&t);
+                    outcome(t, ok)
+                }
+            }
+        }
+        Cmd::Backup { dest } => {
+            backup::backup(&engine, &dest)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Serve { listen } => server::serve(engine, listen).map(|()| ExitCode::SUCCESS),
-        Cmd::Vault(_) => unreachable!("handled above"),
+        Cmd::Vault(_) | Cmd::Restore { .. } => unreachable!("handled above"),
+    }
+}
+
+fn over_http(command: Cmd, remote: &remote::Remote, as_json: bool) -> Result<ExitCode> {
+    let show = |t: &Value| {
+        let text = |k: &str| t[k].as_str().unwrap_or("-").to_string();
+        let reason = t["reason"]
+            .as_str()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        println!(
+            "{}",
+            if as_json {
+                t.to_string()
+            } else {
+                format!("{} {}{reason}", text("id"), text("phase"))
+            }
+        );
+    };
+    let outcome = |t: Value, wanted: &str| {
+        show(&t);
+        Ok(ExitCode::from(if t["phase"] == wanted { 0 } else { 3 }))
+    };
+    match command {
+        Cmd::Submit {
+            file,
+            key: Some(key),
+            queue: false,
+        } => {
+            let submission = serde_json::from_str(&read_input(&file)?)?;
+            let task = remote.submit(&key, &submission)?;
+            let id = task["id"].as_str().ok_or("server sent no task id")?;
+            outcome(remote.settled(id, None)?, "succeeded")
+        }
+        Cmd::Submit { .. } => Err("over --server, submit needs --key and cannot --queue".into()),
+        Cmd::List => {
+            remote.list()?.iter().for_each(show);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Inspect { id } => {
+            show(&remote.task(&id)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Events { id, after } => {
+            remote.events(&id, after, |e| println!("{e}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Resume { id } => {
+            let (before, _) = remote.act(&id, "resume")?;
+            outcome(
+                remote.settled(&id, before["attempt"].as_u64())?,
+                "succeeded",
+            )
+        }
+        Cmd::Cancel { id } => {
+            let (task, stopped) = remote.act(&id, "cancel")?;
+            if !stopped {
+                eprintln!("koppa: its worker has not stopped yet");
+            }
+            outcome(task, if stopped { "cancelled" } else { "" })
+        }
+        _ => Err("this command is not available over --server".into()),
     }
 }
 

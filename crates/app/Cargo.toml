@@ -14,11 +14,13 @@ path = "src/main.rs"
 failpoints = ["koppa-runtime/failpoints"]
 
 [dependencies]
+koppa-harness.workspace = true
 koppa-runtime.workspace = true
 koppa-vault.workspace = true
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

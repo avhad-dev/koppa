@@ -274,6 +274,139 @@ fn cancel_and_resume_over_http() {
     assert_eq!((status, &t["phase"]), (200, &json!("cancelled")));
 }
 
+/// Caddy with its own throwaway certificate authority, as in deploy/Caddyfile.
+#[test]
+fn https_client_trusts_only_the_given_authority() {
+    let k = Koppa::new();
+    let s = Server::start(&k, None);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let caddy = std::process::Command::new("caddy")
+        .args([
+            "run",
+            "--config",
+            &repo("deploy/Caddyfile"),
+            "--adapter",
+            "caddyfile",
+        ])
+        .env("KOPPA_HTTPS_PORT", &port)
+        .env("KOPPA_UPSTREAM", &s.address)
+        .env("XDG_DATA_HOME", k.dir.path().join("caddy"))
+        .env("XDG_CONFIG_HOME", k.dir.path().join("caddy"))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _caddy = Guard(caddy);
+    let ca = k
+        .dir
+        .path()
+        .join("caddy/caddy/pki/authorities/local/root.crt");
+    wait("Caddy", || {
+        ca.exists() && TcpStream::connect(format!("127.0.0.1:{port}")).is_ok()
+    });
+    let url = format!("https://localhost:{port}");
+    let remote = |extra: &[&str], args: &[&str]| {
+        let mut all = vec!["--server", url.as_str(), "--json"];
+        all.extend(extra);
+        all.extend(args);
+        k.run(&all)
+    };
+    let trusted = ["--ca", ca.to_str().unwrap()];
+    // The certificate can lag the socket by a moment.
+    wait("the certificate", || {
+        remote(&trusted, &["list"]).status.success()
+    });
+
+    let f = k.file("s.json", &happy());
+    let o = remote(&trusted, &["submit", &f, "--key", "k"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let t: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = t["id"].as_str().unwrap();
+    assert_eq!(t["phase"], "succeeded");
+    // The stream is flushed through the proxy and resumes from a cursor.
+    let events = remote(&trusted, &["events", id, "--after", "3"]).stdout;
+    assert_eq!(String::from_utf8(events).unwrap().lines().count(), 3);
+    assert!(
+        !remote(&trusted, &["cancel", id]).status.success(),
+        "ended tasks cannot be cancelled"
+    );
+
+    let untrusted = remote(&[], &["list"]);
+    assert!(!untrusted.status.success());
+    assert!(String::from_utf8_lossy(&untrusted.stderr)
+        .to_lowercase()
+        .contains("certificate"));
+    let bad = k.dir.path().join("bad-token");
+    std::fs::write(&bad, "0".repeat(64)).unwrap();
+    let o = remote(
+        &[&trusted[..], &["--token-file", bad.to_str().unwrap()]].concat(),
+        &["list"],
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("401"));
+    // Being trusted by the system is not enough.
+    let o = k
+        .command(&["--server", &url, "list"])
+        .env("SSL_CERT_FILE", &ca)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "trusts the system's certificate store");
+    let before = k.run(&["vault", "search", "x"]).stdout;
+    assert!(!remote(&trusted, &["vault", "rebuild"]).status.success());
+    assert_eq!(k.run(&["vault", "search", "x"]).stdout, before);
+    let o = k.run(&["--server", "http://example.invalid", "list"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("only sent over https"));
+}
+
+/// A server that can redirect decides where the client goes, so it never does.
+#[test]
+fn https_client_does_not_follow_redirects() {
+    use std::io::{Read, Write};
+    let k = Koppa::new();
+    let token = k.dir.path().join("t");
+    std::fs::write(&token, "secret").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let target = url.clone();
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut c = connection.unwrap();
+            let _ = c.read(&mut [0; 4096]);
+            let first = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let answer = match first {
+                true => format!("307 Temporary Redirect\r\nLocation: {target}/v1/tasks?offset=9"),
+                false => "200 OK".into(),
+            };
+            let _ = write!(
+                c,
+                "HTTP/1.1 {answer}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+            );
+        }
+    });
+    let args = [
+        "--server",
+        &url,
+        "--token-file",
+        token.to_str().unwrap(),
+        "list",
+    ];
+    assert!(!k.run(&args).status.success());
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+struct Guard(Child);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn cancel_frees_the_server_and_resume_is_not_lost() {
@@ -402,4 +535,34 @@ fn cancel_says_when_the_worker_is_still_there() {
         assert!(String::from_utf8_lossy(&o.stderr).contains("not stopped"));
     });
     workers.into_iter().for_each(kill);
+}
+
+#[test]
+fn remote_resume_and_cancel_report_what_happened() {
+    let k = Koppa::new();
+    let s = Server::start(&k, None);
+    let url = format!("http://{}", s.address);
+    let f = k.file("s.json", &happy());
+    let t = k.json(&["submit", &f, "--queue"], 0);
+    let id = t["id"].as_str().unwrap();
+    k.json(&["pause", id], 0);
+    // The server can only start once the lock is free. Until then the task is
+    // paused, which must not be mistaken for the result.
+    let lock = std::fs::File::create(k.state().join("locks").join(id)).unwrap();
+    lock.lock().unwrap();
+    let mut resume = k
+        .command(&["--server", &url, "resume", id])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    drop(lock);
+    assert!(resume.wait().unwrap().success());
+    assert_eq!(k.phase(id), "succeeded");
+
+    let worker = k.park(&["submit", &f], "proposed");
+    let two = k.lines(&["list"], 0)[1]["id"].as_str().unwrap().to_string();
+    let o = k.run(&["--server", &url, "cancel", &two]);
+    assert_eq!(o.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not stopped"));
+    kill(worker);
 }

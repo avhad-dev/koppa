@@ -1,0 +1,11 @@
+# ADR 0004: choices made while building M3
+
+- **Every command is an uncertain effect.** Nothing outside a command can tell how far it got, so a lost result, a timeout or a kill blocks the task until the owner uses `resolve`. Cancelling mid-command also ends in blocked, for the same reason.
+- **No sandbox, no command.** The sandbox is probed before a command is journaled. If the probe fails, the task blocks as `sandbox_unavailable` with no effect recorded, and `resume` tries again. An unreachable external provider also blocks now, instead of failing the task.
+- **Second stage inside the sandbox.** `koppa __confine` sets resource limits and then becomes the command. Limits set on bubblewrap itself could break bubblewrap.
+- **A system call filter for what has no namespace.** Kernel keyrings belong to the user and vsock ignores network namespaces, so bubblewrap alone leaves both open. A small filter, built in Rust and installed by bubblewrap, denies the keyrings, the kernel log, performance counters, `io_uring`, all 32-bit calls, and every socket family except Unix, IP and netlink. It knows x86_64 and aarch64; elsewhere no command runs.
+- **Schedules have no daemon.** `koppa schedule` is meant for cron or systemd timers. The task key contains the schedule name, the interval and the period start, so any number of calls in one period create one task. A later call in the same period continues a run that was interrupted.
+- **Backup leaves things out.** The owner token is a credential, and workspaces are disposable. Notes that are symlinks are copied by content. A backup fails if one leads nowhere, and `restore` refuses a copied state directory whose write-ahead log still holds work. An interrupted task restored elsewhere blocks, because its workspace is gone.
+- **HTTPS is Caddy's job.** Caddy creates a private certificate authority that is never installed. `koppa --server` trusts only the authority it is given and never the system store, and it sends the token over plain HTTP only to this machine.
+- **reqwest with rustls.** rustls uses its default `aws-lc-rs` backend, because its `ring` provider is deprecated.
+- **Checkpoint recovery is a tool.** `scripts/reconcile` tells whether an evaluated tree is still pending, already committed or stale. `scripts/test-reconcile` interrupts commits in a throwaway repository.

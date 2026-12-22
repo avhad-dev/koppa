@@ -2,14 +2,14 @@
 //! shell side of every kernel intent.
 use crate::executor::LocalTools;
 use crate::process::ProcessProvider;
-use crate::sandbox::{Limits, Sandbox};
+use crate::sandbox::Sandbox;
 use crate::store::{Action, Note, Store, StoreError, TaskRow};
 use crate::submission::{Criterion, ProviderSpec, Submission};
 use crate::{checkpoint, sha256_hex};
-use koppa_domain::{Command, Decision, Finding, Intent, Phase, Rejection};
+use koppa_domain::{Command, Decision, Finding, Intent, Phase, Rejection, Task};
 use koppa_harness::{
-    Context, Exchange, Execution, Flow, Grant, Host, Provider, ScriptProvider, StepReport,
-    ToolExecutor, ToolRequest,
+    Context, Exchange, Execution, Flow, Grant, Host, Limits, Provider, Refusal, Scope,
+    ScriptProvider, StepReport, ToolExecutor, ToolRequest,
 };
 use serde_json::{json, Value};
 use std::fs::{DirBuilder, File, TryLockError};
@@ -17,6 +17,9 @@ use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const SCHEDULE: &str = "schedule:";
+const RANDOM: &str = "random:";
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -72,19 +75,28 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn open(root: &Path) -> Result<Engine> {
-        Engine::with_tools(root, Box::new(LocalTools))
+    /// `helper` is the `koppa` binary, needed to confine commands.
+    pub fn open(root: &Path, helper: PathBuf) -> Result<Engine> {
+        let sandbox = Sandbox::detect(helper);
+        let tools = LocalTools {
+            sandbox: sandbox.clone(),
+        };
+        Engine::with_tools(root, sandbox, Box::new(tools))
     }
 
     /// Use another executor. Policy, journaling and the kernel stay the same.
-    pub fn with_tools(root: &Path, tools: Box<dyn ToolExecutor + Send + Sync>) -> Result<Engine> {
+    pub fn with_tools(
+        root: &Path,
+        sandbox: Sandbox,
+        tools: Box<dyn ToolExecutor + Send + Sync>,
+    ) -> Result<Engine> {
         private(root)?;
         let root = root.canonicalize()?;
         private(&root.join("workspaces"))?;
         private(&root.join("locks"))?;
         Ok(Engine {
             root,
-            sandbox: Sandbox::detect(),
+            sandbox,
             tools,
         })
     }
@@ -103,21 +115,54 @@ impl Engine {
 
     /// Create a task, or find the one this key already created.
     pub fn submit(&self, key: Option<&str>, submission: &Value) -> Result<(String, bool)> {
-        let s = Submission::parse(submission).map_err(EngineError::Invalid)?;
         let key = match key {
             Some(k) if k.is_empty() || k.len() > 200 => {
                 return Err(EngineError::Invalid("key must have 1 to 200 bytes".into()))
+            }
+            Some(k) if k.starts_with(SCHEDULE) || k.starts_with(RANDOM) => {
+                return Err(EngineError::Invalid("key uses a reserved prefix".into()))
             }
             Some(k) => k.to_string(),
             None => {
                 let mut raw = [0u8; 16];
                 File::open("/dev/urandom")?.read_exact(&mut raw)?;
-                format!("random:{}", sha256_hex(&raw))
+                format!("{RANDOM}{}", sha256_hex(&raw))
             }
         };
+        self.create(&key, submission)
+    }
+
+    /// Create the task for the period of `every` seconds that contains `now`.
+    /// However often this is called, one period yields one task.
+    pub fn submit_occurrence(
+        &self,
+        name: &str,
+        every: u64,
+        now: u64,
+        submission: &Value,
+    ) -> Result<(String, bool)> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if name.is_empty() || name.len() > 100 || !name.chars().all(plain) {
+            return Err(EngineError::Invalid(
+                "schedule names use letters, digits, - and _".into(),
+            ));
+        }
+        let Some(period) = now.checked_div(every) else {
+            return Err(EngineError::Invalid(
+                "the interval must be at least one second".into(),
+            ));
+        };
+        self.create(
+            &format!("{SCHEDULE}{name}:{every}:{}", period * every),
+            submission,
+        )
+    }
+
+    fn create(&self, key: &str, submission: &Value) -> Result<(String, bool)> {
+        let s = Submission::parse(submission).map_err(EngineError::Invalid)?;
         Ok(self
             .store()?
-            .submit(&key, submission, None, s.acceptance.len() as u64)?)
+            .submit(key, submission, None, s.acceptance.len() as u64)?)
     }
 
     /// Held while working on a task; the OS releases it when the process dies.
@@ -135,10 +180,18 @@ impl Engine {
 
     /// Work on a task until it ends, blocks or pauses.
     pub fn drive(&self, id: &str, entry: Entry) -> Result<TaskRow> {
+        self.drive_from(id, entry, None)
+    }
+
+    /// `drive`, but only from the state the caller has seen, if given.
+    fn drive_from(&self, id: &str, entry: Entry, seen: Option<Task>) -> Result<TaskRow> {
         let mut store = self.store()?;
         store.task(id)?; // Unknown ids must not create lock files.
         let _lock = self.lock(id)?;
         let row = store.task(id)?;
+        if seen.is_some_and(|s| s != row.state) {
+            return Ok(row);
+        }
         let submission = Submission::parse(&row.submission).map_err(EngineError::Invalid)?;
         let workspace = self.workspace(id);
         let state = row.state;
@@ -161,13 +214,24 @@ impl Engine {
             (Phase::Paused | Phase::Blocked, _) => return Ok(row),
             _ => Command::Recover,
         };
-        let decision = store.apply(id, command, Note::None)?;
+        // Tell the provider why this observation is not a normal one.
+        let resolved = match command {
+            Command::Resolve { applied: true, .. } => {
+                let mut o = store.open_action(id)?.observation.unwrap_or(json!({}));
+                o["resolved"] = json!("applied");
+                Some(o)
+            }
+            _ => None,
+        };
+        let note = resolved.as_ref().map_or(Note::None, Note::Observation);
+        let decision = store.apply(id, command, note)?;
         let mut worker = Worker {
             engine: self,
             store,
             id,
             attempt: decision.task().attempt,
             submission: &submission,
+            limits: submission.limits.commands(),
             workspace,
         };
         if worker.settle(decision)? == Flow::Continue {
@@ -185,7 +249,7 @@ impl Engine {
             ProviderSpec::Process { argv } => Box::new(ProcessProvider {
                 sandbox: self.sandbox.clone(),
                 argv: argv.clone(),
-                limits: limits(s),
+                limits: s.limits.commands(),
             }),
         }
     }
@@ -198,29 +262,33 @@ impl Engine {
         store.apply(id, Command::Cancel, Note::None)?;
         // The worker is now fenced, kills its provider or command and lets go.
         // Driving then settles the effect, or finds the task already ended.
-        match self.drive_when_free(id, Entry::Continue) {
+        match self.drive_when_free(id, Entry::Continue, None) {
             Err(EngineError::Busy) => Ok((store.task(id)?, false)),
             other => Ok((other?, true)),
         }
     }
 
-    /// `drive`, unless someone is really working on the task.
-    pub fn drive_if_idle(&self, id: &str, entry: Entry) -> Result<TaskRow> {
-        match self.drive(id, entry) {
+    /// Carry out an owner's request made when the task was in state `seen`. If
+    /// it has moved on since, that request is outdated and changes nothing.
+    pub fn drive_if_idle(&self, id: &str, entry: Entry, seen: Task) -> Result<TaskRow> {
+        // Continuing never overrides the owner, so it is never outdated.
+        let expected = (entry != Entry::Continue).then_some(seen);
+        match self.drive_from(id, entry, expected) {
             // A worker that was only just told to stop still holds the lock.
-            Err(EngineError::Busy) => match self.store()?.task(id)?.state.phase {
-                Phase::Queued | Phase::Paused | Phase::Blocked => self.drive_when_free(id, entry),
-                _ => Err(EngineError::Busy),
-            },
+            Err(EngineError::Busy)
+                if matches!(seen.phase, Phase::Queued | Phase::Paused | Phase::Blocked) =>
+            {
+                self.drive_when_free(id, entry, expected)
+            }
             other => other,
         }
     }
 
     /// `drive`, after giving a worker that was just stopped time to let go.
-    fn drive_when_free(&self, id: &str, entry: Entry) -> Result<TaskRow> {
+    fn drive_when_free(&self, id: &str, entry: Entry, seen: Option<Task>) -> Result<TaskRow> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match self.drive(id, entry) {
+            match self.drive_from(id, entry, seen) {
                 Err(EngineError::Busy) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
@@ -236,22 +304,10 @@ impl Engine {
     }
 
     /// Queued and interrupted tasks, for a restarted server.
-    pub fn unfinished(&self) -> Result<Vec<String>> {
+    pub fn unfinished(&self) -> Result<Vec<TaskRow>> {
         let live = |p| !matches!(p, Phase::Paused | Phase::Blocked) && !p.terminal();
         let rows = self.store()?.tasks()?;
-        Ok(rows
-            .into_iter()
-            .filter(|t| live(t.state.phase))
-            .map(|t| t.id)
-            .collect())
-    }
-}
-
-fn limits(s: &Submission) -> Limits {
-    Limits {
-        wall: Duration::from_secs(s.limits.command_seconds),
-        output_bytes: s.limits.output_bytes,
-        scratch_bytes: s.limits.scratch_bytes,
+        Ok(rows.into_iter().filter(|t| live(t.state.phase)).collect())
     }
 }
 
@@ -262,10 +318,18 @@ struct Worker<'a> {
     id: &'a str,
     attempt: u64,
     submission: &'a Submission,
+    limits: Limits,
     workspace: PathBuf,
 }
 
 impl Worker<'_> {
+    fn scope(&self) -> Scope<'_> {
+        Scope {
+            workspace: &self.workspace,
+            limits: &self.limits,
+        }
+    }
+
     /// Commit a decision, or learn that this attempt no longer owns the task.
     fn apply(&mut self, command: Command, note: Note<'_>) -> Result<Option<Decision>> {
         match self.store.apply(self.id, command, note) {
@@ -311,9 +375,9 @@ impl Worker<'_> {
         let execution = self
             .engine
             .tools
-            .execute(grant, &request, &self.workspace, &|| self.cancelled());
+            .execute(grant, &request, self.scope(), &|| self.cancelled());
         checkpoint("after_effect");
-        let (known, observation) = match execution {
+        let (known, observation) = match &execution {
             Execution::Known(v) => (true, v),
             Execution::Unknown(v) => (false, v),
         };
@@ -322,7 +386,15 @@ impl Worker<'_> {
             effect,
             known,
         };
-        self.apply(observe, Note::Observation(&observation))
+        let note = if known {
+            Note::Observation(observation)
+        } else {
+            Note::Unknown {
+                observation,
+                reason: "effect_unknown",
+            }
+        };
+        self.apply(observe, note)
     }
 
     fn reconcile(&mut self, effect: u64) -> Result<Option<Decision>> {
@@ -330,7 +402,7 @@ impl Worker<'_> {
         let finding =
             self.engine
                 .tools
-                .reconcile(&request, action.preimage.as_deref(), &self.workspace);
+                .reconcile(&request, action.preimage.as_deref(), self.scope());
         let command = Command::Reconcile {
             attempt: self.attempt,
             effect,
@@ -423,7 +495,10 @@ impl Host for Worker<'_> {
         })
     }
 
-    fn observe(&mut self, _step: StepReport<'_>) -> Result<()> {
+    fn observe(&mut self, step: StepReport<'_>) -> Result<()> {
+        if let Err(e) = step.reply {
+            eprintln!("koppa: {}: {e}", self.id);
+        }
         checkpoint("proposed");
         Ok(())
     }
@@ -436,10 +511,17 @@ impl Host for Worker<'_> {
         let tools = &self.engine.tools;
         let preimage = tools
             .ready(&request)
-            .and_then(|()| tools.preimage(&request, &self.workspace));
+            .and_then(|()| tools.preimage(&request, self.scope()));
         let preimage = match preimage {
             Ok(p) => p,
-            Err(why) => return self.deny(call, why),
+            Err(Refusal::Denied(why)) => return self.deny(call, why),
+            Err(Refusal::Unavailable(why)) => {
+                eprintln!("koppa: {}: {why}", self.id);
+                let block = Command::Block {
+                    attempt: self.attempt,
+                };
+                return self.propose_and_run(block, Note::Reason("sandbox_unavailable"));
+            }
         };
         let propose = Command::Propose {
             attempt: self.attempt,
@@ -462,9 +544,13 @@ impl Host for Worker<'_> {
     }
 
     fn give_up(&mut self, reason: &'static str) -> Result<Flow> {
-        let fail = Command::Fail {
-            attempt: self.attempt,
+        let attempt = self.attempt;
+        // An unreachable provider says nothing about the task: let it be resumed.
+        let command = if reason == "provider_unavailable" {
+            Command::Block { attempt }
+        } else {
+            Command::Fail { attempt }
         };
-        self.propose_and_run(fail, Note::Reason(reason))
+        self.propose_and_run(command, Note::Reason(reason))
     }
 }

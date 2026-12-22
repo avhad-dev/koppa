@@ -4,11 +4,23 @@
 //! are each bounded by `Limits::scratch_bytes`, and
 //! optionally one writable directory at `/workspace`. It has no network, no
 //! host environment, no inherited descriptors and its own PID namespace that
-//! dies with this process.
+//! dies with this process. A system call filter (`seccomp`) covers what has no
+//! namespace. A second stage inside (`confine`) sets resource limits.
+use crate::{confine, seccomp};
+use koppa_harness::Limits;
+use rustix::io::{fcntl_setfd, FdFlags};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Where the second stage is mounted.
+const HELPER: &str = "/koppa";
+
+/// Held while a descriptor is meant to be inherited by exactly one child.
+static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// Existing members are mounted read-only; nothing else of the host is visible.
 const TOOLCHAIN: [&str; 7] = [
@@ -20,23 +32,6 @@ const TOOLCHAIN: [&str; 7] = [
     "/lib64",
     "/opt",
 ];
-
-#[derive(Clone, Debug)]
-pub struct Limits {
-    pub wall: Duration,
-    pub output_bytes: usize,
-    pub scratch_bytes: u64,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Limits {
-            wall: Duration::from_secs(60),
-            output_bytes: 64 * 1024,
-            scratch_bytes: 64 * 1024 * 1024,
-        }
-    }
-}
 
 /// Confinement could not be established, so nothing was run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +46,7 @@ impl std::error::Error for Unavailable {}
 
 #[derive(Debug)]
 pub struct Output {
-    /// `None` when the command was killed, so its effects are unknown.
+    /// `None` when koppa stopped the command, so its effects are unknown.
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -61,11 +56,13 @@ pub struct Output {
 #[derive(Clone, Debug)]
 pub struct Sandbox {
     bwrap: Option<PathBuf>,
+    /// The `koppa` binary, which runs the second stage.
+    helper: PathBuf,
 }
 
 impl Sandbox {
     /// Use `KOPPA_BWRAP` or the first `bwrap` on `PATH`.
-    pub fn detect() -> Sandbox {
+    pub fn detect(helper: PathBuf) -> Sandbox {
         let bwrap = match std::env::var_os("KOPPA_BWRAP") {
             Some(p) => Some(PathBuf::from(p)),
             None => std::env::var_os("PATH").and_then(|path| {
@@ -74,7 +71,7 @@ impl Sandbox {
                     .find(|p| p.is_file())
             }),
         };
-        Sandbox { bwrap }
+        Sandbox { bwrap, helper }
     }
 
     fn base(&self, limits: &Limits) -> Result<Command, Unavailable> {
@@ -85,8 +82,6 @@ impl Sandbox {
             .bwrap
             .as_ref()
             .ok_or_else(|| Unavailable("bwrap not found".into()))?;
-        // Descriptors opened by our parent would otherwise reach the command.
-        close_fds::set_fds_cloexec_threadsafe(3, &[]);
         let mut c = Command::new(bwrap);
         c.env_clear().args([
             "--unshare-all",
@@ -122,6 +117,12 @@ impl Sandbox {
         )
         .map_err(|e| Unavailable(e.to_string()))?;
         c.args(["--proc", "/proc", "--dev", "/dev"]);
+        // These list the owner's kernel keys, which `seccomp` makes unusable.
+        for list in ["/proc/keys", "/proc/key-users"] {
+            if Path::new(list).exists() {
+                c.args(["--ro-bind", "/dev/null", list]);
+            }
+        }
         for dir in ["/tmp", "/dev/shm"] {
             c.args(["--size", &limits.scratch_bytes.to_string(), "--tmpfs", dir]);
         }
@@ -186,13 +187,36 @@ impl Sandbox {
             }
             c.arg("--ro-bind").arg(host).arg(inside);
         }
-        c.args(["--remount-ro", "/", "--"]).args(argv);
-        let mut child = c
-            .stdin(Stdio::piped())
+        let failed = |e: std::io::Error| Unavailable(format!("cannot start bwrap: {e}"));
+        let filter = seccomp::filter().map_err(failed)?;
+        c.args(["--seccomp", &filter.as_raw_fd().to_string()]);
+        let limit = [limits.memory_bytes, limits.processes, limits.file_bytes];
+        c.arg("--ro-bind")
+            .arg(&self.helper)
+            .args([
+                HELPER,
+                "--remount-ro",
+                "/",
+                "--",
+                HELPER,
+                confine::SUBCOMMAND,
+            ])
+            .args(limit.map(|n| n.to_string()))
+            .args(argv);
+        c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Unavailable(format!("cannot start bwrap: {e}")))?;
+            .stderr(Stdio::piped());
+        let spawned = {
+            let _one = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+            // Descriptors opened by our parent would otherwise reach the
+            // command. Only the filter may, and bubblewrap closes it.
+            close_fds::set_fds_cloexec_threadsafe(3, &[]);
+            let keep = fcntl_setfd(&filter, FdFlags::empty());
+            let spawned = keep.map_err(Into::into).and_then(|()| c.spawn());
+            drop(filter);
+            spawned
+        };
+        let mut child = spawned.map_err(failed)?;
         let readers = (
             capture(child.stdout.take(), limits.output_bytes),
             capture(child.stderr.take(), limits.output_bytes),

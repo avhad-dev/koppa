@@ -2,8 +2,8 @@
 //!
 //! The program gets the context as JSON on stdin and prints one proposal. It
 //! sees neither the workspace nor the network, so it can only propose.
-use crate::sandbox::{Limits, Sandbox};
-use koppa_harness::{parse_reply, Context, Provider, ProviderError, Reply};
+use crate::sandbox::Sandbox;
+use koppa_harness::{parse_reply, Context, Limits, Provider, ProviderError, Reply};
 use std::path::PathBuf;
 
 pub struct ProcessProvider {

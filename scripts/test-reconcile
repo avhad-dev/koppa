@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Interrupt a development commit at each point, in a throwaway repository, and
+# check that recovery neither loses nor repeats it.
+set -euo pipefail
+reconcile=$(cd "$(dirname "$0")" && pwd)/reconcile
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+git init -q "$tmp/repo"
+cd "$tmp/repo"
+git config user.name test
+git config user.email test@localhost
+expect() {
+  local got before after
+  before=$(git rev-parse HEAD; git write-tree; git status --porcelain)
+  got=$("$reconcile" "$2" .)
+  after=$(git rev-parse HEAD; git write-tree; git status --porcelain)
+  [[ $got == "$1" ]] || { echo "FAIL: $3: expected $1, got $got"; exit 1; }
+  [[ $before == "$after" ]] || { echo "FAIL: $3: reconcile changed the repository"; exit 1; }
+}
+mkdir -p docs/verification
+echo base >code && git add -A && git commit -qm 'chore: base'
+base=$(git rev-parse 'HEAD^{tree}')
+echo work >code && git add -A
+candidate=$(git write-tree)
+expect pending "$candidate" 'killed after evaluation'
+echo report >docs/verification/M1.md && git add -A
+expect reported "$candidate" 'killed after writing the report'
+git commit -qm 'feat: work'
+expect committed "$candidate" 'killed after the commit, before the checkpoint'
+echo later >extra && git add -A && git commit -qm 'feat: more'
+expect committed "$candidate" 'an older milestone'
+mkdir many && (cd many && seq 20000 | split -l 1 -a 4) && git add -A
+expect pending "$(git write-tree)" 'a candidate with thousands of changes'
+git rm -rqf many
+echo change >code && git add -A
+next=$(git write-tree)
+echo tampered >code
+expect stale "$next" 'unstaged edit after evaluation'
+git add -A
+expect stale "$next" 'staged edit after evaluation'
+expect stale "$base" 'only the bootstrap commit matches'
+expect stale 0000000000000000000000000000000000000000 'unknown candidate'
+echo 'reconcile: interruptions before and after a commit are recognized'

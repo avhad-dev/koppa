@@ -1,27 +1,42 @@
-//! The standard tool executor: confined file access in the task workspace.
+//! The standard tool executor: confined files and sandboxed commands.
 use crate::fsops;
+use crate::sandbox::Sandbox;
 use crate::sha256_hex;
 use koppa_domain::Finding;
-use koppa_harness::{Execution, Grant, ToolExecutor, ToolRequest, MAX_FILE_BYTES};
-use serde_json::json;
-use std::path::Path;
+use koppa_harness::{Execution, Grant, Refusal, Scope, ToolExecutor, ToolRequest, MAX_FILE_BYTES};
+use serde_json::{json, Value};
 
-pub struct LocalTools;
+pub struct LocalTools {
+    pub sandbox: Sandbox,
+}
+
+fn failed(error: impl std::fmt::Display) -> Value {
+    json!({"ok": false, "error": error.to_string()})
+}
 
 impl ToolExecutor for LocalTools {
-    fn ready(&self, request: &ToolRequest) -> Result<(), String> {
-        let (ToolRequest::ReadFile { path } | ToolRequest::WriteFile { path, .. }) = request;
-        fsops::components(path).map(drop).map_err(|e| e.to_string())
+    fn ready(&self, request: &ToolRequest) -> Result<(), Refusal> {
+        match request {
+            ToolRequest::ReadFile { path } | ToolRequest::WriteFile { path, .. } => {
+                fsops::components(path)
+                    .map(drop)
+                    .map_err(|e| Refusal::Denied(e.to_string()))
+            }
+            ToolRequest::RunCommand { .. } => self
+                .sandbox
+                .probe()
+                .map_err(|e| Refusal::Unavailable(e.to_string())),
+        }
     }
 
-    fn preimage(&self, request: &ToolRequest, workspace: &Path) -> Result<Option<String>, String> {
+    fn preimage(&self, request: &ToolRequest, scope: Scope<'_>) -> Result<Option<String>, Refusal> {
         match request {
             ToolRequest::WriteFile { path, .. } => {
-                fsops::fingerprint(workspace, path, MAX_FILE_BYTES)
+                fsops::fingerprint(scope.workspace, path, MAX_FILE_BYTES)
                     .map(Some)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| Refusal::Denied(e.to_string()))
             }
-            ToolRequest::ReadFile { .. } => Ok(None),
+            ToolRequest::ReadFile { .. } | ToolRequest::RunCommand { .. } => Ok(None),
         }
     }
 
@@ -29,34 +44,50 @@ impl ToolExecutor for LocalTools {
         &self,
         _grant: Grant,
         request: &ToolRequest,
-        workspace: &Path,
-        _cancelled: &dyn Fn() -> bool,
+        scope: Scope<'_>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Execution {
+        let workspace = scope.workspace;
         match request {
             ToolRequest::ReadFile { path } => {
                 Execution::Known(match fsops::read(workspace, path, MAX_FILE_BYTES) {
                     Ok(Some(bytes)) => match String::from_utf8(bytes) {
                         Ok(content) => json!({"ok": true, "content": content}),
-                        Err(_) => json!({"ok": false, "error": "file is not UTF-8"}),
+                        Err(_) => failed("file is not UTF-8"),
                     },
-                    Ok(None) => json!({"ok": false, "error": "file does not exist"}),
-                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                    Ok(None) => failed("file does not exist"),
+                    Err(e) => failed(e),
                 })
             }
             ToolRequest::WriteFile { path, content } => {
-                let before = fsops::fingerprint(workspace, path, MAX_FILE_BYTES).ok();
+                let now = || fsops::fingerprint(workspace, path, MAX_FILE_BYTES).ok();
+                let before = now();
                 match fsops::write(workspace, path, content.as_bytes()) {
                     Ok(()) => Execution::Known(
                         json!({"ok": true, "sha256": sha256_hex(content.as_bytes())}),
                     ),
-                    Err(e) => {
-                        // The rename may have happened before the error.
-                        let after = fsops::fingerprint(workspace, path, MAX_FILE_BYTES).ok();
-                        let result = json!({"ok": false, "error": e.to_string()});
-                        if before.is_some() && before == after {
-                            Execution::Known(result)
+                    // The rename may have happened before the error.
+                    Err(e) if before.is_some() && before == now() => Execution::Known(failed(e)),
+                    Err(e) => Execution::Unknown(failed(e)),
+                }
+            }
+            ToolRequest::RunCommand { argv } => {
+                match self
+                    .sandbox
+                    .run(argv, Some(workspace), scope.limits, cancelled)
+                {
+                    // Refused before anything started.
+                    Err(e) => Execution::Known(failed(e)),
+                    Ok(out) => {
+                        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                        let seen = json!({"ok": out.code == Some(0), "exit_code": out.code,
+                                          "stdout": text(&out.stdout), "stderr": text(&out.stderr),
+                                          "truncated": out.truncated});
+                        // Killed by us or by a signal: it may have stopped halfway.
+                        if out.code.is_some() {
+                            Execution::Known(seen)
                         } else {
-                            Execution::Unknown(result)
+                            Execution::Unknown(seen)
                         }
                     }
                 }
@@ -68,14 +99,14 @@ impl ToolExecutor for LocalTools {
         &self,
         request: &ToolRequest,
         preimage: Option<&str>,
-        workspace: &Path,
+        scope: Scope<'_>,
     ) -> Finding {
         let ToolRequest::WriteFile { path, content } = request else {
             return Finding::Unknown;
         };
         // Not needed if the write runs again, but it may never do so.
-        let _ = fsops::discard_partial(workspace, path);
-        match fsops::fingerprint(workspace, path, MAX_FILE_BYTES) {
+        let _ = fsops::discard_partial(scope.workspace, path);
+        match fsops::fingerprint(scope.workspace, path, MAX_FILE_BYTES) {
             Ok(now) if now == sha256_hex(content.as_bytes()) => Finding::Applied,
             Ok(now) if Some(now.as_str()) == preimage => Finding::NotApplied,
             _ => Finding::Unknown,
@@ -87,6 +118,7 @@ impl ToolExecutor for LocalTools {
 mod tests {
     use super::*;
     use koppa_domain::{decide, Command, Task};
+    use koppa_harness::Limits;
     use std::fs::DirBuilder;
     use std::os::unix::fs::DirBuilderExt;
 
@@ -105,7 +137,14 @@ mod tests {
             let grant = Grant::from_decision(&d).unwrap();
             let request = json!({"tool": "write_file", "path": path, "content": "new"});
             let request = ToolRequest::parse(&request).unwrap();
-            LocalTools.execute(grant, &request, ws.path(), &|| false)
+            let tools = LocalTools {
+                sandbox: Sandbox::detect("/nonexistent".into()),
+            };
+            let scope = Scope {
+                workspace: ws.path(),
+                limits: &Limits::default(),
+            };
+            tools.execute(grant, &request, scope, &|| false)
         };
         assert!(matches!(write("ok"), Execution::Known(v) if v["ok"] == true));
         assert!(matches!(write("locked/new"), Execution::Known(v) if v["ok"] == false));

@@ -1,0 +1,19 @@
+# HTTPS on loopback in front of `koppa serve`.
+#
+# Caddy creates its own certificate authority under $XDG_DATA_HOME/caddy and
+# must not install it into any system trust store. Point clients at
+# pki/authorities/local/root.crt there, e.g. `koppa --server ... --ca root.crt`.
+{
+	admin off
+	skip_install_trust
+	auto_https disable_redirects
+	default_bind 127.0.0.1
+}
+
+https://localhost:{$KOPPA_HTTPS_PORT:8443} {
+	tls internal
+	reverse_proxy {$KOPPA_UPSTREAM:127.0.0.1:7433} {
+		# Deliver server-sent events as they happen.
+		flush_interval -1
+	}
+}

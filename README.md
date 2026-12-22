@@ -2,7 +2,7 @@
 
 ϟ Koppa is an Apache-2.0 project for a local, Unix-native agent runtime. In the intended design, providers propose actions and a deterministic Rust kernel decides what may run. SQLite records task and effect state for crash recovery. The CLI will run tasks with scoped skills, pluggable tools, isolated Git worktrees, Linux command confinement, and local per-step telemetry.
 
-**Status: M2.** Tasks run durably from the CLI and a local HTTP API, with deterministic in-process or sandboxed external providers and file tools. Skills, command execution, Git worktrees and telemetry do not exist yet. [SPEC.md](SPEC.md) defines milestones M1–M4, and `docs/verification/` records what was tested for each. There are no live model calls, public listeners, or telemetry transmissions in scope.
+**Status: M3.** Tasks run durably from the CLI and a local HTTP API, with deterministic in-process or sandboxed external providers, file tools and sandboxed commands. Skills, Git worktrees, Landlock and telemetry do not exist yet. [SPEC.md](SPEC.md) defines milestones M1–M4, and `docs/verification/` records what was tested for each. There are no live model calls, public listeners, or telemetry transmissions in scope.
 
 ## Project identity
 Project name: Koppa (ϟ, the archaic Greek letter). Use `Koppa` in human-facing text and ASCII `koppa` in commands and identifiers. Rust packages: `koppa-domain`, `koppa-harness`, `koppa-runtime`, `koppa-vault`, `koppa-app`; the `koppa-app` binary is `koppa`. The native iOS app display name is Koppa. Keep one CLI/server executable initially (`koppa serve` for the future server command); no separate daemon is required. Use `koppa` as the Nix package name. Do not assume a public registry, domain, Apple bundle identifier or signing identity has been reserved.
@@ -29,6 +29,10 @@ target/debug/koppa serve            # http://127.0.0.1:7433, token in $KOPPA_STA
 ```
 
 A submission names an objective, a provider and acceptance criteria that Koppa checks itself against the bytes in the workspace: `file:<path>:sha256:<hex>` or `file:<path>:equals:<text>`. If a task is interrupted, `koppa resume <id>` continues it. If Koppa cannot tell whether an effect happened, the task blocks until you run `koppa resolve <id> applied` or `not-applied`.
+
+Other commands: `schedule` for cron or systemd timers, `backup` and `restore`, `vault` for linked notes, and `cancel`, `pause` and `events`. `koppa --help` lists them all.
+
+**HTTPS.** Run `koppa serve`, then `caddy run --config deploy/Caddyfile`. Clients must trust Caddy's own authority explicitly: `koppa --server https://localhost:8443 --ca <data dir>/caddy/pki/authorities/local/root.crt list`. Nothing is installed into the system trust store.
 
 ## Map
 `crates/domain`: pure control kernel; `harness`: embeddable intelligence loop; `runtime`: durable state and execution; `vault`: optional knowledge; `app`: CLI/server. `clients/ios`: native SwiftUI. `contracts`: wire schemas. `formal`: TLA+ and Lean. `tests`: fixtures and conformance. `scripts`: gates. `docs`: threat model, research and decisions. `.agents/agents`: canonical role descriptions. `.harness/templates`: tracked handoff templates; active copies under `.harness` are local ignored state, backed up explicitly. `AGENTS.md` is authoritative for development behavior.

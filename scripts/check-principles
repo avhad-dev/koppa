@@ -191,8 +191,10 @@ def crash(log):
     # SIGKILL of the real CLI and server at named checkpoints, then recovery.
     log.tests("koppa-app", "crash_", 3)
     log.tests("koppa-app", "a_lost_workspace", 1)
-    log.tests("koppa-app", "cancel_", 5 if LINUX else 3)
+    log.tests("koppa-app", "a_waiting_resume", 1)
+    log.tests("koppa-app", "cancel_", 6 if LINUX else 3)
     log.tests("koppa-runtime", "a_failed_write", 1)
+    log.run("scripts/test-reconcile")
     # Test hooks must not reach the package.
     out = log.run("nix", "build", "--no-link", "--no-update-lock-file", "--print-out-paths", ".#default")
     package = pathlib.Path(re.findall(r"^/nix/store/\S+", out, re.M)[-1], "bin/koppa")
@@ -204,7 +206,7 @@ def crash(log):
 @gate(7, "replay")
 def replay(log):
     log.tests("koppa-runtime", "replay_", 2)
-    log.tests("koppa-app", "replay_", 2)
+    log.tests("koppa-app", "replay_", 3)
     log.tests("koppa-app", "live_worker_excludes", 1)
 
 
@@ -215,10 +217,11 @@ def security(log):
     log.tests("koppa-runtime", "path_traversal", 1)
     log.tests("koppa-harness", "", 3)
     log.tests("koppa-app", "auth_", 1)
-    log.tests("koppa-app", "security_", 2)
-    log.tests("koppa-app", "limits_", 2 if LINUX else 1)
+    log.tests("koppa-app", "security_", 4 if LINUX else 2)
+    log.tests("koppa-app", "limits_", 3 if LINUX else 1)
+    log.tests("koppa-app", "https_", 1)
     log.tests("koppa-app", "provider_without_a_sandbox", 1)
-    log.tests("koppa-runtime", "sandbox_", 5 if LINUX else 1)
+    log.tests("koppa-app", "sandbox_", 6 if LINUX else 1)
     if not LINUX:
         log.not_verified.append("Linux isolation target (not applicable to this host)")
     with tempfile.TemporaryDirectory() as tmp:
@@ -368,6 +371,7 @@ def performance(log):
 def integrity(log):
     log.tests("koppa-runtime", "integrity_", 2)
     log.tests("koppa-vault", "", 8)
+    log.tests("koppa-app", "integrity_", 1)
 
 
 # --- 15 ----------------------------------------------------------------------

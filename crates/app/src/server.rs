@@ -10,7 +10,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use koppa_runtime::auth;
 use koppa_runtime::engine::{Engine, EngineError, Entry};
-use koppa_runtime::store::StoreError;
+use koppa_runtime::store::{StoreError, TaskRow};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -75,16 +75,18 @@ async fn blocking<T: Send + 'static>(
 
 /// Work on a task in the background. The task itself is already durable, so a
 /// crash here only delays it until the next start.
-fn dispatch(app: Arc<App>, id: String, entry: Entry) {
+fn dispatch(app: Arc<App>, task: TaskRow, entry: Entry) {
     tokio::spawn(async move {
         let Ok(_permit) = app.workers.acquire().await else {
             return;
         };
         // Errors were already printed; the state is the source of truth.
-        let _ = blocking(&app, move |e| match e.drive_if_idle(&id, entry) {
-            // Someone else is on it.
-            Err(EngineError::Busy) => Ok(()),
-            other => other.map(drop),
+        let _ = blocking(&app, move |e| {
+            match e.drive_if_idle(&task.id, entry, task.state) {
+                // Someone else is on it.
+                Err(EngineError::Busy) => Ok(()),
+                other => other.map(drop),
+            }
         })
         .await;
     });
@@ -125,7 +127,7 @@ async fn submit(
     })
     .await?;
     if new {
-        dispatch(app, task.id.clone(), Entry::Continue);
+        dispatch(app, task.clone(), Entry::Continue);
     }
     let status = if new {
         StatusCode::CREATED
@@ -184,7 +186,7 @@ async fn resume(
             "an effect must be resolved first".into(),
         ));
     }
-    dispatch(app, id, Entry::Resume);
+    dispatch(app, task.clone(), Entry::Resume);
     Ok((StatusCode::ACCEPTED, Json(wire(&task))).into_response())
 }
 
@@ -285,8 +287,8 @@ pub fn serve(engine: Engine, listen: SocketAddr) -> Result<()> {
         .block_on(async move {
             let listener = tokio::net::TcpListener::bind(listen).await?;
             println!("listening on http://{}", listener.local_addr()?);
-            for id in unfinished {
-                dispatch(app.clone(), id, Entry::Continue);
+            for task in unfinished {
+                dispatch(app.clone(), task, Entry::Continue);
             }
             axum::serve(listener, routes).await?;
             Ok(())

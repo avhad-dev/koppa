@@ -39,7 +39,10 @@
         "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000 },
         "command_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
         "output_bytes": { "type": "integer", "minimum": 1, "maximum": 16777216 },
-        "scratch_bytes": { "type": "integer", "minimum": 1, "maximum": 4294967296 }
+        "scratch_bytes": { "type": "integer", "minimum": 1, "maximum": 4294967296 },
+        "memory_bytes": { "type": "integer", "minimum": 1, "maximum": 1099511627776 },
+        "processes": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "file_bytes": { "type": "integer", "minimum": 1, "maximum": 1099511627776 }
       }
     }
   }

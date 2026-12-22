@@ -8,7 +8,9 @@ mod tools;
 pub use provider::{
     parse_reply, Context, Exchange, Proposal, Provider, ProviderError, Reply, ScriptProvider,
 };
-pub use tools::{Execution, Grant, ToolExecutor, ToolRequest, MAX_FILE_BYTES, TOOLS};
+pub use tools::{
+    Execution, Grant, Limits, Refusal, Scope, ToolExecutor, ToolRequest, MAX_FILE_BYTES, TOOLS,
+};
 
 use serde_json::Value;
 use std::time::{Duration, Instant};

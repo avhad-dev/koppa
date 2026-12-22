@@ -1,15 +1,61 @@
 use koppa_domain::{Class, Decision, Finding, Intent};
 use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
 
-pub const TOOLS: [&str; 2] = ["read_file", "write_file"];
+pub const TOOLS: [&str; 3] = ["read_file", "write_file", "run_command"];
 pub const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// Bounds on everything a task starts.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub wall: Duration,
+    /// Kept per output stream; the rest is discarded.
+    pub output_bytes: usize,
+    /// Size of each private scratch mount.
+    pub scratch_bytes: u64,
+    /// Address space of each process, not of the whole command.
+    pub memory_bytes: u64,
+    pub processes: u64,
+    /// Largest file the command can write.
+    pub file_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            wall: Duration::from_secs(60),
+            output_bytes: 64 << 10,
+            scratch_bytes: 64 << 20,
+            memory_bytes: 4 << 30,
+            processes: 256,
+            file_bytes: 256 << 20,
+        }
+    }
+}
+
+/// Where an effect may act, and how much it may use.
+#[derive(Clone, Copy, Debug)]
+pub struct Scope<'a> {
+    pub workspace: &'a Path,
+    pub limits: &'a Limits,
+}
+
+/// Why a valid request does not become an effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not allowed. The provider is told and may try something else.
+    Denied(String),
+    /// Allowed, but cannot be done safely here. The task blocks for the owner.
+    Unavailable(String),
+}
 
 /// A validated tool call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolRequest {
     ReadFile { path: String },
     WriteFile { path: String, content: String },
+    RunCommand { argv: Vec<String> },
 }
 
 impl ToolRequest {
@@ -38,6 +84,17 @@ impl ToolRequest {
                 },
                 &["path", "content"],
             ),
+            "run_command" => {
+                let argv = o.get("argv").and_then(Value::as_array);
+                let argv: Option<Vec<String>> =
+                    argv.and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect());
+                match argv {
+                    Some(argv) if !argv.is_empty() && !argv.iter().any(|a| a.contains('\0')) => {
+                        (ToolRequest::RunCommand { argv }, &["argv"])
+                    }
+                    _ => return Err("`argv` must be a non-empty array of strings".into()),
+                }
+            }
             _ => return Err("unknown tool".into()),
         };
         if let Some(k) = o
@@ -58,6 +115,8 @@ impl ToolRequest {
         match self {
             ToolRequest::ReadFile { .. } => Class::Read,
             ToolRequest::WriteFile { .. } => Class::Reconcilable,
+            // Nobody can tell from outside how far a command got.
+            ToolRequest::RunCommand { .. } => Class::Uncertain,
         }
     }
 }
@@ -99,18 +158,18 @@ pub enum Execution {
 /// see only granted, validated requests and cannot change policy.
 pub trait ToolExecutor {
     /// Refuse before anything is journaled, for example without a sandbox.
-    fn ready(&self, request: &ToolRequest) -> Result<(), String>;
+    fn ready(&self, request: &ToolRequest) -> Result<(), Refusal>;
     /// State recorded with the intent, for later reconciliation.
-    fn preimage(&self, request: &ToolRequest, workspace: &Path) -> Result<Option<String>, String>;
+    fn preimage(&self, request: &ToolRequest, scope: Scope<'_>) -> Result<Option<String>, Refusal>;
     fn execute(
         &self,
         grant: Grant,
         request: &ToolRequest,
-        workspace: &Path,
+        scope: Scope<'_>,
         cancelled: &dyn Fn() -> bool,
     ) -> Execution;
     /// Compare the world with the recorded intent after a lost observation.
-    fn reconcile(&self, request: &ToolRequest, preimage: Option<&str>, workspace: &Path)
+    fn reconcile(&self, request: &ToolRequest, preimage: Option<&str>, scope: Scope<'_>)
         -> Finding;
 }
 
@@ -142,6 +201,9 @@ mod tests {
             json!({"tool": "read_file"}),
             json!({"tool": "read_file", "path": 1}),
             json!({"tool": "write_file", "path": "a"}),
+            json!({"tool": "run_command", "argv": "ls"}),
+            json!({"tool": "run_command", "argv": []}),
+            json!({"tool": "run_command", "argv": ["ls"], "network": true}),
         ] {
             assert!(ToolRequest::parse(&bad).is_err(), "accepted {bad}");
         }

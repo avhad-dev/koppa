@@ -1,9 +1,10 @@
 //! Validated task submissions (`contracts/submission.schema.json`).
 use crate::{fsops, sha256_hex};
-use koppa_harness::MAX_FILE_BYTES;
+use koppa_harness::{Limits, MAX_FILE_BYTES};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,15 +33,35 @@ pub struct TaskLimits {
     pub command_seconds: u64,
     pub output_bytes: usize,
     pub scratch_bytes: u64,
+    pub memory_bytes: u64,
+    pub processes: u64,
+    pub file_bytes: u64,
 }
 
 impl Default for TaskLimits {
     fn default() -> Self {
+        let l = Limits::default();
         TaskLimits {
             max_steps: 50,
-            command_seconds: 60,
-            output_bytes: 64 * 1024,
-            scratch_bytes: 64 * 1024 * 1024,
+            command_seconds: l.wall.as_secs(),
+            output_bytes: l.output_bytes,
+            scratch_bytes: l.scratch_bytes,
+            memory_bytes: l.memory_bytes,
+            processes: l.processes,
+            file_bytes: l.file_bytes,
+        }
+    }
+}
+
+impl TaskLimits {
+    pub fn commands(&self) -> Limits {
+        Limits {
+            wall: Duration::from_secs(self.command_seconds),
+            output_bytes: self.output_bytes,
+            scratch_bytes: self.scratch_bytes,
+            memory_bytes: self.memory_bytes,
+            processes: self.processes,
+            file_bytes: self.file_bytes,
         }
     }
 }
@@ -69,6 +90,9 @@ impl Submission {
             || !within(l.command_seconds, 3600)
             || !within(l.output_bytes as u64, 16 << 20)
             || !within(l.scratch_bytes, 4 << 30)
+            || !within(l.memory_bytes, 1 << 40)
+            || !within(l.processes, 4096)
+            || !within(l.file_bytes, 1 << 40)
         {
             return Err("a limit is out of range".into());
         }

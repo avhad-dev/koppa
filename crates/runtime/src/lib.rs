@@ -2,11 +2,14 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod backup;
+pub mod confine;
 pub mod engine;
 pub mod executor;
 pub mod fsops;
 pub mod process;
 pub mod sandbox;
+mod seccomp;
 pub mod store;
 pub mod submission;
 

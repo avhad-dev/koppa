@@ -206,3 +206,20 @@ fn integrity_backup_restores_equal_state_and_detects_damage() {
     std::fs::write(&damaged, bytes).unwrap();
     assert!(Store::verify(&damaged).is_err());
 }
+
+#[test]
+fn integrity_first_use_by_many_processes_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..60 {
+        let path = dir.path().join(format!("{round}.sqlite"));
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    Store::open(&path).unwrap().tasks().unwrap();
+                });
+            }
+        });
+    }
+}
