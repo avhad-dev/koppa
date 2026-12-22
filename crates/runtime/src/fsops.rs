@@ -7,9 +7,11 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs::{File, Metadata, Permissions};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -240,18 +242,58 @@ pub fn siblings(path: &Path, what: &str) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Why the worktree at `root` cannot be moved. Worktrees in it are known by a
-/// `.git` file, and somewhere else there is a path to that file.
-pub fn immovable(root: &Path) -> Option<&'static str> {
-    let is_file = |p: &Path| root.join(p).symlink_metadata().is_ok_and(|m| m.is_file());
-    unrecorded(root).iter().find_map(|(path, why)| match why {
-        &UNREADABLE => Some("a folder that cannot be read"),
-        _ if path.ends_with(".git") && is_file(path) => Some("another worktree"),
-        _ => None,
-    })
+/// Why the worktree at `root` cannot be moved, and what helps. Git connects a
+/// worktree and its repository by paths in both directions: a `.git` file here,
+/// `worktrees/<name>/gitdir` there. Either end in `root` would lose the other.
+pub fn immovable(root: &Path) -> Option<String> {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let list = |entries: std::fs::ReadDir| {
+            let typed = |e: Result<std::fs::DirEntry>| e.and_then(|e| Ok((e.file_type()?, e)));
+            entries.map(typed).collect::<Result<Vec<_>>>()
+        };
+        let Ok(entries) = std::fs::read_dir(&dir).and_then(list) else {
+            let at = dir.display();
+            return Some(format!("{at} cannot be read; make it readable"));
+        };
+        for (kind, entry) in entries {
+            let name = entry.file_name();
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if !kind.is_file() || dir == root {
+                continue;
+            } else if name.eq_ignore_ascii_case(".git") {
+                let at = dir.display();
+                return Some(format!(
+                    "{at} is another worktree; move that elsewhere with git worktree move"
+                ));
+            } else if name == "gitdir" && is_worktree_record(&dir) {
+                let repo = dir.ancestors().nth(2).unwrap_or(root);
+                // Not a part of a repository, such as that of a submodule.
+                let inside = repo.ancestors().take_while(|p| *p != root);
+                let git = inside.filter(|p| p.ends_with(".git")).last();
+                let at = git.and_then(Path::parent).unwrap_or(repo).display();
+                return Some(format!(
+                    "{at} is a repository with worktrees of its own; move that elsewhere and \
+                     run git worktree repair in it, with the paths of those worktrees"
+                ));
+            }
+        }
+    }
+    None
 }
 
-const UNREADABLE: &str = "it cannot be read";
+/// Whether `dir` is what a repository records of a worktree that is still
+/// there. A locked one can be on a drive that is not connected.
+fn is_worktree_record(dir: &Path) -> bool {
+    let kept = |pointer: &[u8]| {
+        let path = Path::new(OsStr::from_bytes(pointer.trim_ascii_end()));
+        !is_absent(&dir.join(path)) || !is_absent(&dir.join("locked"))
+    };
+    let pointer = || read(dir, "gitdir", 1 << 16);
+    dir.parent().is_some_and(|p| p.ends_with("worktrees"))
+        && pointer().map_or(true, |p| p.is_some_and(|p| kept(&p)))
+}
 
 /// Entries Git leaves out without failing.
 pub fn unrecorded(root: &Path) -> Vec<(PathBuf, &'static str)> {
@@ -261,7 +303,7 @@ pub fn unrecorded(root: &Path) -> Vec<(PathBuf, &'static str)> {
             found.push((path.strip_prefix(root).unwrap_or(path).into(), why));
         };
         let Ok(entries) = std::fs::read_dir(&dir) else {
-            leave_out(&dir, UNREADABLE);
+            leave_out(&dir, "it cannot be read");
             continue;
         };
         for entry in entries.flatten() {
@@ -356,6 +398,60 @@ mod tests {
             let now = tree_fingerprint(dir.path(), pointer).unwrap();
             assert_ne!(now, last, "step {i}");
             last = now;
+        }
+    }
+
+    #[test]
+    fn only_paths_from_elsewhere_make_a_tree_immovable() {
+        let outer = tempfile::tempdir().unwrap();
+        let there = outer.path().join("there");
+        std::fs::write(&there, "").unwrap();
+        let there = there.to_str().unwrap();
+        for (file, pointer, locked, named) in [
+            ("gitdir", there, false, None),
+            (".git", there, false, None),
+            ("notes/gitdir", there, false, None),
+            ("worktrees/notes", there, false, None),
+            // A fixture, or a worktree that was deleted.
+            ("a/.gitted/worktrees/w/gitdir", "/nowhere/.git", false, None),
+            (
+                "a/.git/worktrees/w/gitdir",
+                "/nowhere/.git",
+                true,
+                Some("a"),
+            ),
+            ("a/.git/worktrees/w/gitdir", there, false, Some("a")),
+            (
+                "a/.git/worktrees/w/gitdir",
+                "../../../../../there",
+                false,
+                Some("a"),
+            ),
+            (
+                "a/.git/modules/m/worktrees/w/gitdir",
+                there,
+                false,
+                Some("a"),
+            ),
+            ("a/b.git/worktrees/w/gitdir", there, false, Some("a/b.git")),
+            ("a/b/.git", there, false, Some("a/b")),
+        ] {
+            let root = outer.path().join("ws");
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{pointer}\n")).unwrap();
+            if locked {
+                std::fs::write(path.with_file_name("locked"), "").unwrap();
+            }
+            let why = immovable(&root);
+            match named {
+                None => assert_eq!(why, None, "{file} {pointer}"),
+                Some(at) => {
+                    let at = format!("{} is ", root.join(at).display());
+                    assert!(why.as_ref().is_some_and(|w| w.starts_with(&at)), "{why:?}");
+                }
+            }
+            std::fs::remove_dir_all(&root).unwrap();
         }
     }
 

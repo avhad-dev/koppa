@@ -336,6 +336,51 @@ fn crash_recovery_does_not_move_nested_worktrees() {
     k.json(&["resume", &id], 0);
 }
 
+/// The worktree outside leads into the repository, and would lose it.
+#[test]
+fn crash_recovery_does_not_move_repositories_with_worktrees() {
+    for (bare, relative) in [(false, false), (true, false), (false, true)] {
+        let k = Koppa::new();
+        let repo = project(&k);
+        let f = k.file("s.json", &scripted(&repo, &[finish()]));
+        kill(k.park(&["submit", &f], "provisioned"));
+        let id = k.only();
+        let ws = k.workspace(&id);
+        let (inner, outside) = (ws.join("a/inner"), k.dir.path().join("outside"));
+        let kind: &[&str] = if bare { &["--bare"] } else { &[] };
+        let clone = [&["clone", "-q"], kind, &[".", inner.to_str().unwrap()]].concat();
+        git(&repo, &clone);
+        let config = format!("worktree.useRelativePaths={relative}");
+        let add = [
+            "-c",
+            &config,
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            outside.to_str().unwrap(),
+        ];
+        git(&inner, &add);
+        let o = k.run(&["resume", &id]);
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(3), "{said}");
+        let named = format!("{} is a repository with worktrees", inner.display());
+        assert!(said.contains(&named), "{said}");
+        git(&outside, &["status"]);
+        // Following the advice helps.
+        let elsewhere = k.dir.path().join("b/elsewhere");
+        std::fs::create_dir(k.dir.path().join("b")).unwrap();
+        std::fs::rename(&inner, &elsewhere).unwrap();
+        git(
+            &elsewhere,
+            &["worktree", "repair", outside.to_str().unwrap()],
+        );
+        git(&outside, &["status"]);
+        k.json(&["resume", &id], 0);
+        git(&outside, &["status"]);
+    }
+}
+
 /// The old worktree moves before the new one is made, which can fail.
 #[test]
 fn crash_recovery_says_where_the_old_worktree_is_even_if_it_fails() {

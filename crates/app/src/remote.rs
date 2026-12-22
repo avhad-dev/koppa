@@ -99,12 +99,23 @@ impl Remote {
     }
 
     /// Follow events after `cursor` until the task ends, reconnecting from the
-    /// last one seen when the connection breaks or times out.
-    pub fn events(&self, id: &str, mut cursor: i64, mut each: impl FnMut(&str)) -> Result<()> {
+    /// last one seen when the connection breaks or times out. `accepted` runs
+    /// once, when the server has not refused the request.
+    pub fn events(
+        &self,
+        id: &str,
+        mut cursor: i64,
+        accepted: impl FnOnce(),
+        mut each: impl FnMut(&str),
+    ) -> Result<()> {
         use std::io::{BufRead, BufReader};
+        let mut accepted = Some(accepted);
         loop {
             let request = self.client.get(self.url(&[id, "events"])?);
             let response = self.send(request.header("Last-Event-ID", cursor.to_string()))?;
+            if let Some(accepted) = accepted.take() {
+                accepted();
+            }
             for line in BufReader::new(response).lines() {
                 let Ok(line) = line else { break };
                 if let Some(data) = line.strip_prefix("data: ") {

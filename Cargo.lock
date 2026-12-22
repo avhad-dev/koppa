@@ -837,6 +837,7 @@ dependencies = [
  "koppa-runtime",
  "koppa-vault",
  "reqwest",
+ "rustix",
  "serde_json",
  "tempfile",
  "tokio",

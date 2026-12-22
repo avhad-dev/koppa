@@ -12,7 +12,7 @@ Every external crate the workspace names directly, and why. Gate 1 fails if this
 | `proptest` | domain (tests) | Generated command traces for gate 5. |
 | `reqwest` | app | HTTPS client for `koppa --server`, trusting only a given certificate authority. Uses rustls. |
 | `rusqlite` | runtime, vault | Authoritative state and the derived vault index. Links the SQLite from the Nix shell. |
-| `rustix` | runtime | Safe `openat` with `O_NOFOLLOW` for symlink-proof workspace access, and resource limits for commands. |
+| `rustix` | runtime, app | Safe `openat` with `O_NOFOLLOW` for symlink-proof workspace access, resource limits for commands, and `poll` to notice that nobody reads the output any more. |
 | `serde` | runtime | Strict parsing of submissions. |
 | `serde_json` | harness, runtime, app | Proposals, observations and wire records. |
 | `sha2` | runtime | Payload identity, content reconciliation and token comparison. |

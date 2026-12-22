@@ -225,6 +225,26 @@ fn print(bytes: &[u8]) -> bool {
     }
 }
 
+/// End the program when nobody reads the output any more. `print` only notices
+/// at the next line, which can be hours away.
+fn end_with_reader() {
+    use rustix::event::{poll, PollFd, PollFlags};
+    std::thread::spawn(|| {
+        let out = std::io::stdout();
+        // Asks for nothing, because errors are always reported.
+        let mut fds = [PollFd::new(&out, PollFlags::empty())];
+        while matches!(poll(&mut fds, None), Ok(_) | Err(rustix::io::Errno::INTR)) {
+            let seen = fds[0].revents();
+            if seen.intersects(PollFlags::ERR | PollFlags::HUP) {
+                std::process::exit(0);
+            }
+            if !seen.is_empty() {
+                return; // Cannot be watched.
+            }
+        }
+    });
+}
+
 fn line(t: &TaskRow) -> String {
     let reason = t
         .reason
@@ -549,8 +569,7 @@ fn over_http(command: Cmd, remote: &remote::Remote, as_json: bool) -> Result<Exi
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Events { id, after } => {
-            remote.events(&id, after, |e| {
-                // It could follow the task for hours, for nobody.
+            remote.events(&id, after, end_with_reader, |e| {
                 if !print(format!("{e}\n").as_bytes()) {
                     std::process::exit(0);
                 }

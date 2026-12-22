@@ -338,21 +338,41 @@ fn https_client_trusts_only_the_given_authority() {
     let paused = k.json(&["submit", &f, "--queue", "--key", "p"], 0);
     let paused = paused["id"].as_str().unwrap();
     k.json(&["pause", paused], 0);
-    let mut reader = k
-        .command(&["--server", &url, "--ca", trusted[1], "events", paused])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    drop(reader.stdout.take());
-    let mut ended = None;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while ended.is_none() && std::time::Instant::now() < deadline {
-        ended = reader.try_wait().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    let events = k.lines(&["events", paused], 0).len();
+    assert!(events > 0);
+    // Nobody reads at all, or until there is nothing more to read for now.
+    for read in [0, events] {
+        let mut reader = k
+            .command(&["--server", &url, "--ca", trusted[1], "events", paused])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(reader.stdout.take().unwrap());
+        for _ in 0..read {
+            out.read_line(&mut String::new()).unwrap();
+        }
+        // As long as somebody reads, it waits for more.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let early = reader.try_wait().unwrap();
+        drop(out);
+        let mut ended = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while ended.is_none() && std::time::Instant::now() < deadline {
+            ended = reader.try_wait().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = reader.kill();
+        let _ = reader.wait();
+        assert_eq!(early, None, "after {read} events");
+        assert_eq!(ended.and_then(|s| s.code()), Some(0), "after {read} events");
     }
-    let _ = reader.kill();
-    let _ = reader.wait();
-    assert_eq!(ended.and_then(|s| s.code()), Some(0));
+    // An error stays one, even if nobody reads.
+    for wrong in [&["events", "t-none"][..], &["events", paused, "--after=-5"]] {
+        let mut c = k.command(&["--server", &url, "--ca", trusted[1]]);
+        let mut child = c.args(wrong).stdout(Stdio::piped()).spawn().unwrap();
+        drop(child.stdout.take());
+        assert_eq!(child.wait().unwrap().code(), Some(1), "{wrong:?}");
+    }
 
     let untrusted = remote(&[], &["list"]);
     assert!(!untrusted.status.success());

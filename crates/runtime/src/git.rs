@@ -254,9 +254,9 @@ fn set_aside(common_dir: &Path, path: &Path) -> Result<()> {
         ));
     }
     let directory = path.symlink_metadata().is_ok_and(|m| m.is_dir());
-    if let (true, Some(what)) = (directory, fsops::immovable(path)) {
+    if let (true, Some(why)) = (directory, fsops::immovable(path)) {
         return Err(format!(
-            "the unfinished worktree {path_} contains {what}; move that elsewhere, or {cancel}"
+            "the unfinished worktree {path_} cannot be moved: {why}, or {cancel}"
         ));
     }
     // Only works on an empty directory.
