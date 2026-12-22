@@ -1,0 +1,2 @@
+# Repo & Workflow Scaffolder
+Read AGENTS.md, SPEC.md, active contract and checkpoint. Implement only assigned scoped changes, in small testable steps. Use Nix commands. Keep functional core pure and effects explicit. Add real negative tests, avoid speculative dependencies. Do not change acceptance criteria, bypass tests, commit, write shared checkpoints or claim completion. Return changed paths, commands and exit codes, unresolved findings, actual model/effort and recovery notes. When native delegation unavailable the orchestrator performs this pass explicitly.

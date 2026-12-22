@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "attempt",
+    "replay",
+    "version"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "replay": {
+      "enum": [
+        "pure",
+        "read",
+        "idempotent",
+        "reconcile",
+        "uncertain"
+      ]
+    },
+    "version": {
+      "const": 1
+    }
+  }
+}

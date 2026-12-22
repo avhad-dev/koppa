@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Replace with real integration smoke at M1/M2 per SPEC; never pretend seed is product.
+echo 'BLOCKED: end-to-end product smoke not implemented' >&2
+exit 1

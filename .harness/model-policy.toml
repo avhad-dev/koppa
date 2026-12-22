@@ -1,0 +1,21 @@
+# Preferences, not confirmed provider identifiers. Discover actual capabilities.
+[mechanical]
+codex = "Luna"
+claude = "Haiku"
+antigravity = "Hydrogen"
+effort = "low"
+[routine]
+codex = "Terra"
+claude = "Sonnet"
+antigravity = "Hydrogen"
+effort = "medium"
+[critical]
+codex = "Sol"
+claude = "Opus"
+antigravity = "Hydrogen"
+effort = "high_or_maximum_supported"
+[policy]
+latest_suitable = true
+allow_same_agent_fallback = true
+allow_account_changes = false
+allow_new_paid_api_usage = false

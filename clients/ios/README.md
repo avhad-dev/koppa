@@ -1,0 +1,2 @@
+# Koppa for iOS
+Set the app display name to Koppa; do not invent a registered bundle identifier or signing identity. M1 creates a native SwiftUI project with a minimal task list/detail view and typed JSON client. Prefer a checked-in Xcode project or reproducible Nix-managed generator. No signing or physical deployment required. On Darwin with compatible Xcode, build for simulator with signing disabled and run available tests. Otherwise report NOT_VERIFIED for target; validate shared fixtures on host. No public endpoints or secrets.

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+for cmd in git cargo rustc rustfmt cargo-clippy python3 jq sqlite3 caddy cargo-deny gitleaks shellcheck nixfmt lean; do
+  command -v "$cmd" >/dev/null || { echo "BLOCKED: missing $cmd" >&2; exit 1; }
+done
+if ! command -v tlc >/dev/null; then echo 'BLOCKED: resolve TLC executable in pinned Nix shell'; exit 1; fi
+if [[ $(uname -s) == Linux ]]; then command -v bwrap >/dev/null || exit 1; fi
+if [[ $(uname -s) == Darwin ]] && command -v xcodebuild >/dev/null && xcodebuild -version >/dev/null 2>&1; then
+  echo 'Xcode available; verify simulator separately'
+else
+  echo 'NOT_VERIFIED: native iOS target (Xcode unavailable)'
+fi
+printf 'Host: %s %s\n' "$(uname -s)" "$(uname -m)"
