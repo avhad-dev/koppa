@@ -307,8 +307,8 @@ impl Engine {
             return keep(files, "found in place of the worktree");
         }
         let Some(Worktree { origin, state }) = store.worktree(id)? else {
-            let used = workspace.exists() && std::fs::read_dir(&workspace)?.next().is_some();
-            if used && !discard {
+            let empty = || std::fs::read_dir(&workspace).is_ok_and(|mut d| d.next().is_none());
+            if !discard && !fsops::is_absent(&workspace) && !empty() {
                 return keep(&workspace, "the task left files");
             }
             return Ok(fsops::remove_tree(&workspace)?);
@@ -317,16 +317,25 @@ impl Engine {
             WorktreeState::Ready(c) => Some(c),
             _ => None,
         };
+        // Records already lead here if a move was interrupted before the rename.
+        let next = fsops::free_name(&workspace, git::LEFT);
         if !discard {
             match origin.doubt(&self.sandbox, &workspace, made) {
                 Ok(None) => {}
                 Ok(Some(why)) => return keep(&workspace, why),
                 // It is done already, and this deletes nothing.
-                Err(_) if state == WorktreeState::Removed && !workspace.exists() => return Ok(()),
+                Err(_) if state == WorktreeState::Removed && fsops::is_absent(&workspace) => {
+                    return Ok(())
+                }
+                Err(why) => return keep(&workspace, &why),
+            }
+            match origin.doubt(&self.sandbox, &next, made) {
+                Ok(None) => {}
+                Ok(Some(why)) => return keep(&workspace, why),
                 Err(why) => return keep(&workspace, &why),
             }
         }
-        for path in left.iter().chain([&workspace]) {
+        for path in left.iter().chain([&next, &workspace]) {
             origin.remove(path, made).map_err(EngineError::Git)?;
         }
         store.set_worktree(id, &WorktreeState::Removed)?;
@@ -512,12 +521,14 @@ impl Worker<'_> {
             return Ok(());
         };
         if w.state == WorktreeState::Planned {
-            let checkout = w.origin.provision(&self.engine.sandbox, &self.workspace)?;
+            let checkout = w.origin.provision(&self.engine.sandbox, &self.workspace);
+            // Also if that failed: the old one may have been moved before.
             let left = fsops::siblings(&self.workspace, git::LEFT);
             for old in left.map_err(|e| e.to_string())? {
                 let (id, old) = (self.id, old.display());
-                eprintln!("koppa: {id}: an unfinished worktree is now {old}");
+                crate::warning!("{id}: what was in its unfinished worktree is in {old}");
             }
+            let checkout = checkout?;
             checkpoint("provisioned");
             let ready = WorktreeState::Ready(checkout);
             let saved = self.store.set_worktree(self.id, &ready);
@@ -707,7 +718,7 @@ impl Host for Worker<'_> {
             return Ok(Flow::Stop);
         }
         if let Err(why) = self.provision() {
-            eprintln!("koppa: {}: {why}", self.id);
+            crate::warning!("{}: {why}", self.id);
             return self.block("worktree_unavailable");
         }
         if !self.workspace.is_dir() {
@@ -737,7 +748,7 @@ impl Host for Worker<'_> {
 
     fn observe(&mut self, step: StepReport<'_>) -> Result<()> {
         if let Err(e) = step.reply {
-            eprintln!("koppa: {}: {e}", self.id);
+            crate::warning!("{}: {e}", self.id);
         }
         let (usage, token_source, cost_source) = consumption(&step, self.submission.pricing);
         self.measure(Step {
@@ -766,7 +777,7 @@ impl Host for Worker<'_> {
             Ok(p) => p,
             Err(Refusal::Denied(why)) => return self.deny(call, why),
             Err(Refusal::Unavailable(why)) => {
-                eprintln!("koppa: {}: {why}", self.id);
+                crate::warning!("{}: {why}", self.id);
                 return self.block("sandbox_unavailable");
             }
         };

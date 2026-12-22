@@ -50,7 +50,7 @@ impl From<EngineError> for Failure {
             ) => StatusCode::CONFLICT,
             _ => {
                 // Details may name local paths, so they go to the operator only.
-                eprintln!("koppa: {e}");
+                koppa_runtime::warning!("{e}");
                 return Failure(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into());
             }
         };
@@ -286,7 +286,7 @@ pub fn serve(engine: Engine, listen: SocketAddr) -> Result<()> {
         .build()?
         .block_on(async move {
             let listener = tokio::net::TcpListener::bind(listen).await?;
-            println!("listening on http://{}", listener.local_addr()?);
+            say!("listening on http://{}", listener.local_addr()?);
             for task in unfinished {
                 dispatch(app.clone(), task, Entry::Continue);
             }

@@ -848,3 +848,43 @@ fn telemetry_calls_an_absurd_cost_unavailable() {
     assert_eq!(step["cost_source"], "unavailable", "{step}");
     assert!(step["cost_microusd"].is_null(), "{step}");
 }
+
+/// `koppa list | head` and the like: no panic, and a task runs to its end.
+#[test]
+fn closed_output_pipes_are_harmless() {
+    use std::process::Stdio;
+    let k = Koppa::new();
+    let f = k.file("s.json", &script(&[write("artifact.txt", "ok"), finish()]));
+    let bad = k.file("bad.json", &script(&[finish()]));
+    let closed = |args: &[&str]| {
+        let mut c = k.command(args);
+        let mut child = c
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Nobody reads from the start.
+        drop((child.stdout.take(), child.stderr.take()));
+        child.wait().unwrap().code()
+    };
+    assert_eq!(closed(&["submit", &f, "--key", "a"]), Some(0));
+    assert_eq!(closed(&["submit", &bad, "--key", "b"]), Some(3));
+    let id = k.lines(&["list"], 0)[0]["id"].as_str().unwrap().to_string();
+    for args in [
+        &["list"][..],
+        &["list", "--json"],
+        &["inspect", &id],
+        &["inspect", &id, "--json"],
+        &["events", &id],
+        &["skill", "list"],
+    ] {
+        assert_eq!(closed(args), Some(0), "{args:?}");
+    }
+    assert_eq!(closed(&["inspect", "t-none"]), Some(1));
+    // A full disk is not a closed pipe.
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    if let Ok(full) = full {
+        let status = k.command(&["list"]).stdout(full).status().unwrap();
+        assert_eq!(status.code(), Some(1));
+    }
+}

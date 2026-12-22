@@ -299,6 +299,117 @@ fn crash_recovery_keeps_what_the_owner_did() {
     }
 }
 
+/// Not a submodule, but Git's records of it hold a path into this one.
+#[test]
+fn crash_recovery_does_not_move_nested_worktrees() {
+    let k = Koppa::new();
+    let repo = project(&k);
+    let f = k.file("s.json", &scripted(&repo, &[finish()]));
+    kill(k.park(&["submit", &f], "provisioned"));
+    let id = k.only();
+    let ws = k.workspace(&id);
+    let nested = ws.join("a/nested");
+    let add = ["worktree", "add", "-q", "--detach"];
+    git(&ws, &[&add[..], &[nested.to_str().unwrap()]].concat());
+    let list = git(&repo, &["worktree", "list"]);
+    let o = k.run(&["resume", &id]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(3), "{said}");
+    assert!(said.contains("another worktree"), "{said}");
+    assert_eq!(git(&repo, &["worktree", "list"]), list);
+    // It could be anywhere that Koppa cannot look.
+    let mode = |m| {
+        let dir = std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(ws.join("a"), dir).unwrap();
+    };
+    mode(0o000);
+    let o = k.run(&["resume", &id]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    mode(0o755);
+    assert!(said.contains("cannot be read"), "{said}");
+    assert!(nested.exists() && !Path::new(&format!("{}.left0", ws.display())).exists());
+    // Following the advice helps.
+    git(
+        &repo,
+        &["worktree", "remove", "--force", nested.to_str().unwrap()],
+    );
+    k.json(&["resume", &id], 0);
+}
+
+/// The old worktree moves before the new one is made, which can fail.
+#[test]
+fn crash_recovery_says_where_the_old_worktree_is_even_if_it_fails() {
+    let k = Koppa::new();
+    let repo = project(&k);
+    let f = k.file("s.json", &scripted(&repo, &[finish()]));
+    kill(k.park(&["submit", &f], "provisioned"));
+    let id = k.only();
+    let ws = k.workspace(&id);
+    std::fs::write(ws.join("mine"), "precious").unwrap();
+    let mut c = k.command(&["resume", &id]);
+    let o = c.env("KOPPA_BWRAP", "/nonexistent/bwrap").output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(3), "{said}");
+    let aside = PathBuf::from(format!("{}.left0", ws.display()));
+    assert!(aside.join("mine").exists() && said.contains(aside.to_str().unwrap()));
+    k.json(&["resume", &id], 0);
+    assert!(aside.join("mine").exists());
+}
+
+/// Killed after the records were led to the new place, before the files moved.
+#[test]
+fn crash_in_the_middle_of_a_move_leaves_nothing_behind() {
+    for work in [false, true] {
+        let k = Koppa::new();
+        let repo = project(&k);
+        let f = k.file("s.json", &scripted(&repo, &[finish()]));
+        kill(k.park(&["submit", &f], "provisioned"));
+        let id = k.only();
+        let ws = k.workspace(&id);
+        if work {
+            git(&ws, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        }
+        let records = repo.join(".git/worktrees").join(&id);
+        let moved = format!("{}.left0/.git\n", ws.display());
+        std::fs::write(records.join("gitdir"), moved).unwrap();
+        // Even without the files, the records are not forgotten.
+        k.run(&["cancel", &id]);
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert_eq!(k.run(&["cleanup", &id]).status.code(), Some(1));
+        assert!(records.exists());
+        assert!(k.run(&["cleanup", &id, "--discard"]).status.success());
+        assert!(!records.exists(), "a stale record");
+    }
+}
+
+#[test]
+fn cleanup_removes_whatever_took_the_place_of_a_worktree() {
+    let k = Koppa::new();
+    let repo = project(&k);
+    let kept = k.dir.path().join("kept");
+    std::fs::create_dir(&kept).unwrap();
+    std::fs::write(kept.join("f"), "x").unwrap();
+    let nowhere = k.dir.path().join("nowhere");
+    let plain = script(&[write("artifact.txt", "ok"), finish()]);
+    let git_task = scripted(&repo, &[finish()]);
+    let cases = [None, Some(&kept), Some(&nowhere)];
+    let cases = cases.iter().flat_map(|c| [(c, &plain), (c, &git_task)]);
+    for (i, (link, task)) in cases.enumerate() {
+        let id = id(&k.submit(&i.to_string(), task, 0));
+        let ws = k.workspace(&id);
+        std::fs::remove_dir_all(&ws).unwrap();
+        match link {
+            Some(target) => std::os::unix::fs::symlink(target, &ws).unwrap(),
+            None => std::fs::write(&ws, "mine").unwrap(),
+        }
+        assert_eq!(k.run(&["cleanup", &id]).status.code(), Some(1));
+        assert!(ws.symlink_metadata().is_ok());
+        let o = k.run(&["cleanup", &id, "--discard"]);
+        assert!(o.status.success(), "{o:?}");
+        assert!(ws.symlink_metadata().is_err() && kept.join("f").exists());
+    }
+}
+
 /// Git refuses to move these, so neither does Koppa.
 #[test]
 fn crash_recovery_does_not_touch_submodules() {
@@ -328,6 +439,18 @@ fn crash_recovery_does_not_touch_submodules() {
     paths.retain(|p| before.get(*p) != after.get(*p));
     assert!(paths.is_empty(), "changed: {paths:?}");
     assert!(ws.join("lib/.git").exists());
+    // Git keeps the submodule's repository, and with it the commit.
+    git(&ws, &[&file[..], &["deinit", "-f", "lib"]].concat());
+    let o = k.run(&["resume", &id]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(records.join("modules/lib").exists() && ws.exists());
+    // The message says how to go on, and that works.
+    assert!(said.contains("has submodules"), "{said}");
+    assert!(said.contains("cancel the task"), "{said}");
+    k.run(&["cancel", &id]);
+    assert_eq!(k.run(&["cleanup", &id]).status.code(), Some(1));
+    assert!(k.run(&["cleanup", &id, "--discard"]).status.success());
+    assert!(!records.exists() && !ws.exists());
 }
 
 /// The one rule, in every state: without `--discard`, cleanup deletes nothing

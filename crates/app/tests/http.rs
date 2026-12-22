@@ -334,6 +334,25 @@ fn https_client_trusts_only_the_given_authority() {
         !remote(&trusted, &["cancel", id]).status.success(),
         "ended tasks cannot be cancelled"
     );
+    // A task that does not end keeps its stream open, but not for nobody.
+    let paused = k.json(&["submit", &f, "--queue", "--key", "p"], 0);
+    let paused = paused["id"].as_str().unwrap();
+    k.json(&["pause", paused], 0);
+    let mut reader = k
+        .command(&["--server", &url, "--ca", trusted[1], "events", paused])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(reader.stdout.take());
+    let mut ended = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while ended.is_none() && std::time::Instant::now() < deadline {
+        ended = reader.try_wait().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = reader.kill();
+    let _ = reader.wait();
+    assert_eq!(ended.and_then(|s| s.code()), Some(0));
 
     let untrusted = remote(&[], &["list"]);
     assert!(!untrusted.status.success());

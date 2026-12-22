@@ -141,6 +141,10 @@ pub fn remove_tree(root: &Path) -> Result<()> {
         }
         Ok(())
     }
+    // Something else can have taken its place; a symlink is not followed.
+    if root.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        return std::fs::remove_file(root);
+    }
     let removed = match std::fs::remove_dir_all(root) {
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
             unlock(root)?;
@@ -203,6 +207,12 @@ pub fn tree_fingerprint(root: &Path, except: impl Fn(&Path, &Metadata) -> bool) 
     Ok(crate::sha256_hex(&hash.finalize()))
 }
 
+/// Whether there is nothing at `path`, not even a symlink that leads nowhere.
+pub fn is_absent(path: &Path) -> bool {
+    let there = path.symlink_metadata();
+    there.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
 /// A name next to `path` that nothing uses yet: `path.what0` and so on.
 pub fn free_name(path: &Path, what: &str) -> PathBuf {
     let free = |n: u32| {
@@ -230,6 +240,19 @@ pub fn siblings(path: &Path, what: &str) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Why the worktree at `root` cannot be moved. Worktrees in it are known by a
+/// `.git` file, and somewhere else there is a path to that file.
+pub fn immovable(root: &Path) -> Option<&'static str> {
+    let is_file = |p: &Path| root.join(p).symlink_metadata().is_ok_and(|m| m.is_file());
+    unrecorded(root).iter().find_map(|(path, why)| match why {
+        &UNREADABLE => Some("a folder that cannot be read"),
+        _ if path.ends_with(".git") && is_file(path) => Some("another worktree"),
+        _ => None,
+    })
+}
+
+const UNREADABLE: &str = "it cannot be read";
+
 /// Entries Git leaves out without failing.
 pub fn unrecorded(root: &Path) -> Vec<(PathBuf, &'static str)> {
     let (mut found, mut dirs) = (Vec::new(), vec![root.to_path_buf()]);
@@ -238,7 +261,7 @@ pub fn unrecorded(root: &Path) -> Vec<(PathBuf, &'static str)> {
             found.push((path.strip_prefix(root).unwrap_or(path).into(), why));
         };
         let Ok(entries) = std::fs::read_dir(&dir) else {
-            leave_out(&dir, "it cannot be read");
+            leave_out(&dir, UNREADABLE);
             continue;
         };
         for entry in entries.flatten() {

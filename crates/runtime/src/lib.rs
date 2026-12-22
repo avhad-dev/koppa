@@ -1,6 +1,15 @@
 //! Effect shell around the pure kernel: durable state, confined files, sandbox.
 #![forbid(unsafe_code)]
 
+/// Like `eprintln!`, but a closed pipe is not a reason to panic half-way.
+#[macro_export]
+macro_rules! warning {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "koppa: {}", format_args!($($arg)*));
+    }};
+}
+
 pub mod auth;
 pub mod backup;
 pub mod confine;

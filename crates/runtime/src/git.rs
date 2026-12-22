@@ -180,7 +180,8 @@ impl Origin {
         let unread = |e: std::io::Error| format!("cannot check the worktree: {e}");
         let empty = match std::fs::read_dir(path) {
             Ok(mut entries) => Some(entries.next().is_none()),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            // Unlike a symlink that leads nowhere.
+            Err(_) if fsops::is_absent(path) => None,
             Err(e) => return Err(unread(e)),
         };
         let Some(made) = made else {
@@ -244,10 +245,19 @@ pub const LEFT: &str = "left";
 fn set_aside(common_dir: &Path, path: &Path) -> Result<()> {
     let failed = |e: std::io::Error| format!("unfinished worktree: {e}");
     let records = registrations(common_dir, path).map_err(failed)?;
-    // Git does not move these either: they contain the path of their files.
+    // Git does not move these either: they contain the path of their files, also
+    // after `git submodule deinit`.
+    let (path_, cancel) = (path.display(), "cancel the task and use cleanup --discard");
     if records.iter().any(|dir| dir.join("modules").exists()) {
-        let path = path.display();
-        return Err(format!("submodules are in use in the unfinished {path}"));
+        return Err(format!(
+            "the unfinished worktree {path_} has submodules; save what you need, then {cancel}"
+        ));
+    }
+    let directory = path.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if let (true, Some(what)) = (directory, fsops::immovable(path)) {
+        return Err(format!(
+            "the unfinished worktree {path_} contains {what}; move that elsewhere, or {cancel}"
+        ));
     }
     // Only works on an empty directory.
     let there = path.symlink_metadata().is_ok() && std::fs::remove_dir(path).is_err();

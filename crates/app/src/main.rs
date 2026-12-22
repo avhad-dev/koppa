@@ -1,6 +1,13 @@
 //! `koppa`: command line and local server over one runtime.
 #![forbid(unsafe_code)]
 
+/// Like `println!`, but nobody reading the output any more is no reason to panic.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let _ = crate::print(format!("{}\n", format_args!($($arg)*)).as_bytes());
+    }};
+}
+
 mod remote;
 mod server;
 
@@ -204,6 +211,20 @@ fn wire(t: &TaskRow) -> Value {
            "attempt": t.state.attempt, "reason": t.reason, "created_ms": t.created_ms})
 }
 
+/// Returns whether anybody still reads the output.
+fn print(bytes: &[u8]) -> bool {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => false,
+        Err(e) => {
+            // A full disk, say. Success would be a lie.
+            koppa_runtime::warning!("cannot write the output: {e}");
+            std::process::exit(1)
+        }
+    }
+}
+
 fn line(t: &TaskRow) -> String {
     let reason = t
         .reason
@@ -222,7 +243,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("koppa: {e}");
+            koppa_runtime::warning!("{e}");
             ExitCode::FAILURE
         }
     }
@@ -245,7 +266,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let engine = Engine::open(&state, std::env::current_exe()?)?;
     // Commands that act on one task print it and report success or not.
     let outcome = |t: TaskRow, ok: bool| {
-        println!(
+        say!(
             "{}",
             if cli.json {
                 wire(&t).to_string()
@@ -271,7 +292,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let t = match engine.drive(&id, Entry::Continue) {
                 // Repeated while the first call still runs: report, do not wait.
                 Err(e @ EngineError::Busy) if !new => {
-                    eprintln!("koppa: {e}");
+                    koppa_runtime::warning!("{e}");
                     engine.store()?.task(&id)?
                 }
                 other => other?,
@@ -281,7 +302,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::List => {
             for t in engine.store()?.tasks()? {
-                println!(
+                say!(
                     "{}",
                     if cli.json {
                         wire(&t).to_string()
@@ -308,19 +329,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let v = json!({"task": wire(&t), "effects": effects, "denied": denied,
                                "workspace": workspace, "worktree": worktree, "skills": skills,
                                "steps": steps});
-                println!("{v}");
+                say!("{v}");
                 return Ok(ExitCode::SUCCESS);
             }
-            println!("{}", line(&t));
-            println!(
+            say!("{}", line(&t));
+            say!(
                 "objective  {}",
                 t.submission["objective"].as_str().unwrap_or_default()
             );
-            println!("attempt    {}", t.state.attempt);
-            println!("workspace  {}", workspace.display());
+            say!("attempt    {}", t.state.attempt);
+            say!("workspace  {}", workspace.display());
             if let Some(w) = &worktree {
                 let text = |k: &str| w[k].as_str().unwrap_or("-");
-                println!(
+                say!(
                     "worktree   {} of {} at {}",
                     text("state"),
                     text("repo"),
@@ -328,11 +349,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
             if !skills.is_empty() {
-                println!("skills     {}", skills.join(", "));
+                say!("skills     {}", skills.join(", "));
             }
             for e in &effects {
                 let text = |k: &str| e[k].as_str().unwrap_or("-").to_string();
-                println!(
+                say!(
                     "effect     {} {} {} {}",
                     text("id"),
                     text("tool"),
@@ -340,10 +361,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     text("status")
                 );
             }
-            println!("denied     {denied}");
-            steps.iter().for_each(|s| println!("{}", step_line(s)));
+            say!("denied     {denied}");
+            steps.iter().for_each(|s| say!("{}", step_line(s)));
             if t.state.phase.name() == "blocked" && t.state.open.is_some() {
-                println!(
+                say!(
                     "next       check what happened, then: koppa resolve {id} applied|not-applied"
                 );
             }
@@ -359,7 +380,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     return Ok(ExitCode::SUCCESS);
                 };
                 cursor = last.seq;
-                events.iter().for_each(|e| println!("{}", e.wire()));
+                for e in &events {
+                    if !print(format!("{}\n", e.wire()).as_bytes()) {
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                }
             }
         }
         Cmd::Resume { id } => {
@@ -371,7 +396,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Cancel { id } => {
             let (t, stopped) = engine.cancel(&id)?;
             if !stopped {
-                eprintln!("koppa: its worker has not stopped yet");
+                koppa_runtime::warning!("its worker has not stopped yet");
             }
             let ok = stopped && t.state.phase.name() == "cancelled";
             outcome(t, ok)
@@ -408,14 +433,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Diff { id, ignored } => {
             let patch = engine.diff(&id, ignored)?;
-            patch.notes.iter().for_each(|n| eprintln!("koppa: {n}"));
+            patch
+                .notes
+                .iter()
+                .for_each(|n| koppa_runtime::warning!("{n}"));
             if patch.bytes.is_empty() && engine.changed(&id)? {
-                eprintln!(
-                    "koppa: Git shows no difference, but files changed in {}",
+                koppa_runtime::warning!(
+                    "Git shows no difference, but files changed in {}",
                     engine.workspace(&id).display()
                 );
             }
-            std::io::stdout().write_all(&patch.bytes)?;
+            print(&patch.bytes);
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Cleanup { id, discard } => {
@@ -474,8 +502,8 @@ fn skill(cmd: SkillCmd, engine: &Engine) -> Result<ExitCode> {
                 .ok_or("a skill file is named <name>.md")?;
             engine.add_skill(name, &read_input(&file)?, replace)?;
         }
-        SkillCmd::List => engine.skills()?.iter().for_each(|n| println!("{n}")),
-        SkillCmd::Show { name } => print!("{}", engine.skill(&name)?.text),
+        SkillCmd::List => engine.skills()?.iter().for_each(|n| say!("{n}")),
+        SkillCmd::Show { name } => drop(print(engine.skill(&name)?.text.as_bytes())),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -487,7 +515,7 @@ fn over_http(command: Cmd, remote: &remote::Remote, as_json: bool) -> Result<Exi
             .as_str()
             .map(|r| format!(" ({r})"))
             .unwrap_or_default();
-        println!(
+        say!(
             "{}",
             if as_json {
                 t.to_string()
@@ -521,7 +549,12 @@ fn over_http(command: Cmd, remote: &remote::Remote, as_json: bool) -> Result<Exi
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Events { id, after } => {
-            remote.events(&id, after, |e| println!("{e}"))?;
+            remote.events(&id, after, |e| {
+                // It could follow the task for hours, for nobody.
+                if !print(format!("{e}\n").as_bytes()) {
+                    std::process::exit(0);
+                }
+            })?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Resume { id } => {
@@ -534,7 +567,7 @@ fn over_http(command: Cmd, remote: &remote::Remote, as_json: bool) -> Result<Exi
         Cmd::Cancel { id } => {
             let (task, stopped) = remote.act(&id, "cancel")?;
             if !stopped {
-                eprintln!("koppa: its worker has not stopped yet");
+                koppa_runtime::warning!("its worker has not stopped yet");
             }
             outcome(task, if stopped { "cancelled" } else { "" })
         }
@@ -566,23 +599,26 @@ fn vault(cmd: VaultCmd, vault: &Vault, as_json: bool) -> Result<ExitCode> {
             let n = vault.read(&id)?;
             let back = vault.backlinks(&id)?;
             if as_json {
-                println!(
+                say!(
                     "{}",
                     json!({"id": n.id, "scope": n.scope, "source": n.source, "title": n.title,
                            "body": n.body, "links": n.links, "backlinks": back})
                 );
             } else {
-                println!("# {}\n\n{}\n", n.title, n.body);
-                println!(
+                say!("# {}\n\n{}\n", n.title, n.body);
+                say!(
                     "scope {} | source {} | links {:?} | linked from {:?}",
-                    n.scope, n.source, n.links, back
+                    n.scope,
+                    n.source,
+                    n.links,
+                    back
                 );
             }
         }
         VaultCmd::Link { from, to } => vault.link(&from, &to)?,
         VaultCmd::Search { query, scope } => {
             for (id, title) in vault.search(&query, scope.as_deref())? {
-                println!(
+                say!(
                     "{}",
                     if as_json {
                         json!({"id": id, "title": title}).to_string()
@@ -592,11 +628,11 @@ fn vault(cmd: VaultCmd, vault: &Vault, as_json: bool) -> Result<ExitCode> {
                 );
             }
         }
-        VaultCmd::Rebuild => println!("indexed {} notes", vault.rebuild()?),
+        VaultCmd::Rebuild => say!("indexed {} notes", vault.rebuild()?),
     }
     if reports {
         for problem in vault.problems()? {
-            eprintln!("koppa: skipped {problem}");
+            koppa_runtime::warning!("skipped {problem}");
         }
     }
     Ok(ExitCode::SUCCESS)
