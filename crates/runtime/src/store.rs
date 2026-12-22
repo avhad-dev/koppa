@@ -1,7 +1,7 @@
 //! Authoritative SQLite state. Every change is one transaction that loads the
 //! task, asks the kernel, and writes state, event and effect intent together.
 use crate::sha256_hex;
-use koppa_domain::{decide, Class, Command, Decision, Phase, Rejection, Task};
+use koppa_domain::{decide, Class, Command, Decision, Finding, Phase, Rejection, Task};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 use serde_json::{json, Value};
 use std::os::unix::fs::OpenOptionsExt;
@@ -367,10 +367,19 @@ impl Store {
                 observation.to_string()
             ])?;
         } else if before.open.is_some() {
+            let applied = matches!(
+                command,
+                Command::Observe { known: true, .. }
+                    | Command::Resolve { applied: true, .. }
+                    | Command::Reconcile {
+                        finding: Finding::Applied,
+                        ..
+                    }
+            );
             let status = match (after.open, after.phase) {
                 (Some(_), Phase::Blocked) => "unknown",
                 (Some(_), _) => "open",
-                (None, Phase::Cancelled) => "abandoned",
+                (None, Phase::Cancelled) if !applied => "abandoned",
                 (None, _) => "done",
             };
             let observation = match note {
@@ -404,6 +413,23 @@ impl Store {
         rows.map(|r| r?).collect()
     }
 
+    /// Tasks from `offset` on, oldest first. A page ends early once it is large,
+    /// so ask again until one is empty.
+    pub fn page(&self, offset: usize) -> Result<Vec<TaskRow>> {
+        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks ORDER BY rowid LIMIT 100 OFFSET ?1");
+        let mut q = self.conn.prepare(&sql)?;
+        let (mut page, mut bytes) = (Vec::new(), 0);
+        for row in q.query_map([offset], task_row)? {
+            let row = row??;
+            bytes += row.submission.to_string().len();
+            page.push(row);
+            if bytes > 4 << 20 {
+                break;
+            }
+        }
+        Ok(page)
+    }
+
     /// Committed events after `cursor`, oldest first.
     pub fn events(&self, id: &str, cursor: i64) -> Result<Vec<Event>> {
         let mut q = self.conn.prepare_cached(
@@ -422,6 +448,13 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The open effect's record, as committed with its intent.
+    pub fn open_action(&self, id: &str) -> Result<Action> {
+        let open = |a: &Action| matches!(a.status.as_str(), "open" | "unknown");
+        let last = self.actions(id)?.into_iter().rev().find(open);
+        last.ok_or_else(|| StoreError::Corrupt("open effect has no intent".into()))
     }
 
     pub fn actions(&self, id: &str) -> Result<Vec<Action>> {
@@ -454,7 +487,11 @@ impl Store {
         };
         // SQLite accepts an empty file, which lets us choose the mode.
         create_private(Path::new(dest), true)?;
-        self.conn.execute("VACUUM INTO ?1", [dest])?;
+        if let Err(e) = self.conn.execute("VACUUM INTO ?1", [dest]) {
+            // Ours, and useless: do not make a retry fail on it.
+            let _ = std::fs::remove_file(dest);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -468,5 +505,26 @@ impl Store {
             return Err(StoreError::Corrupt(format!("integrity check: {check}")));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrity_durability_settings_are_in_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("s.sqlite")).unwrap();
+        for (pragma, wanted) in [("synchronous", 2), ("foreign_keys", 1)] {
+            let value = s
+                .conn
+                .pragma_query_value(None, pragma, |r| r.get::<_, i64>(0));
+            assert_eq!(value.unwrap(), wanted, "{pragma}");
+        }
+        let mode = s
+            .conn
+            .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0));
+        assert_eq!(mode.unwrap(), "wal");
     }
 }

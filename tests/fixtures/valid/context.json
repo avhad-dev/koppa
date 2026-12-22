@@ -1,0 +1,1 @@
+{"version":1,"objective":"o","acceptance":["file:a:equals:x"],"tools":["read_file"],"history":[{"call":{"tool":"read_file","path":"a"},"observation":{"ok":true,"content":"x"}}]}

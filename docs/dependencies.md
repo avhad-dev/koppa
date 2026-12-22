@@ -4,10 +4,15 @@ Every external crate the workspace names directly, and why. Gate 1 fails if this
 
 | Crate | Used by | Why |
 |---|---|---|
+| `axum` | app | HTTP routing and server-sent events on hyper. Only the features in use are enabled. |
+| `clap` | app | Command-line parsing and help. |
 | `close_fds` | runtime | Marks inherited descriptors close-on-exec before a sandboxed command starts. The standard library cannot do this safely. |
+| `futures-util` | app | Turns the event cursor into the stream type axum needs. Already a dependency of axum. |
 | `proptest` | domain (tests) | Generated command traces for gate 5. |
-| `rusqlite` | runtime | Authoritative state. Links the SQLite from the Nix shell. |
+| `rusqlite` | runtime, vault | Authoritative state and the derived vault index. Links the SQLite from the Nix shell. |
 | `rustix` | runtime | Safe `openat` with `O_NOFOLLOW`, needed for symlink-proof workspace access. |
-| `serde_json` | runtime | Submissions, observations and wire records. |
+| `serde` | runtime | Strict parsing of submissions. |
+| `serde_json` | harness, runtime, app | Proposals, observations and wire records. |
 | `sha2` | runtime | Payload identity, content reconciliation and token comparison. |
-| `tempfile` | runtime (tests) | Disposable directories. |
+| `tempfile` | runtime, vault, app (tests) | Disposable directories. |
+| `tokio` | app | Runtime for axum, and a bound on concurrent tasks. |

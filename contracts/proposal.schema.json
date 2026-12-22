@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Proposal",
+  "description": "What an external provider writes to stdout. A request, never an authorization.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": { "const": 1 },
+    "call": {
+      "type": "object",
+      "required": ["tool"],
+      "properties": { "tool": { "type": "string" } }
+    },
+    "finish": { "type": "string" }
+  },
+  "oneOf": [{ "required": ["call"] }, { "required": ["finish"] }]
+}

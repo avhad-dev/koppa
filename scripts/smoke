@@ -1,15 +1,48 @@
 #!/usr/bin/env bash
-# M1 fixture smoke: a real artifact through the kernel, store and filesystem.
-# This is not the product path; M2 replaces it with the CLI.
+# End-to-end smoke of the real binary: submit, interrupt, resume, inspect, and
+# the authenticated HTTP API. Deterministic providers, no network beyond loopback.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-cargo build -q --locked --offline -p koppa-runtime --all-features --example fixture
-# Assign first: this waits for the fixture and keeps its exit status.
-result=$("${CARGO_TARGET_DIR:-target}/debug/examples/fixture" run "$tmp")
-read -r id phase <<<"$result"
-[[ $phase == succeeded ]]
-[[ $(cat "$tmp/$id/artifact.txt") == 'hello koppa' ]]
-[[ $(sqlite3 "$tmp/state.sqlite" 'SELECT group_concat(kind) FROM events') == submit,start,propose,observe,verify,accept ]]
-echo "smoke (M1 fixture): $id $phase"
+server=''
+trap '[[ -z $server ]] || kill "$server" 2>/dev/null; rm -rf "$tmp"' EXIT
+cargo build -q --locked --offline -p koppa-app --all-features
+koppa=${CARGO_TARGET_DIR:-target}/debug/koppa
+export KOPPA_STATE=$tmp/state
+submission=tests/fixtures/valid/submission.json
+fail() { echo "FAIL: smoke: $*" >&2; exit 1; }
+field() { jq -er "$1" <<<"$2"; }
+
+# 1. Submit runs the task; the artifact and the reported phase are real.
+task=$("$koppa" --json submit "$submission" --key smoke)
+id=$(field .id "$task")
+[[ $(field .phase "$task") == succeeded ]] || fail "submit: $task"
+view=$("$koppa" --json inspect "$id")
+[[ $(cat "$(field .workspace "$view")/artifact.txt") == 'hello koppa' ]] || fail 'artifact'
+
+# 2. Kill a run between its effect and the observation, then resume it.
+KOPPA_PARK_AT=after_effect KOPPA_PARK_FILE=$tmp/parked "$koppa" submit "$submission" --key crash >/dev/null &
+worker=$!
+for _ in {1..500}; do [[ ! -e $tmp/parked ]] || break; sleep 0.01; done
+[[ -e $tmp/parked ]] || fail 'never reached the checkpoint'
+kill -9 "$worker"
+wait "$worker" 2>/dev/null || true
+crashed=$("$koppa" --json list | jq -er 'select(.phase == "running").id')
+[[ $(field .phase "$("$koppa" --json resume "$crashed")") == succeeded ]] || fail 'resume'
+[[ $(field '.effects | length' "$("$koppa" --json inspect "$crashed")") == 1 ]] || fail 'duplicate effect'
+
+# 3. The HTTP API sees the same state and refuses strangers.
+"$koppa" serve --listen 127.0.0.1:0 >"$tmp/address" &
+server=$!
+for _ in {1..500}; do [[ ! -s $tmp/address ]] || break; sleep 0.01; done
+url=$(awk '{print $3}' "$tmp/address")
+[[ $(curl -s -o /dev/null -w '%{http_code}' "$url/v1/tasks") == 401 ]] || fail 'unauthenticated access'
+tasks=$(curl -sf -H "Authorization: Bearer $(cat "$KOPPA_STATE/token")" "$url/v1/tasks")
+[[ $(field '[.[].phase] | unique | join(",")' "$tasks") == succeeded ]] || fail "http: $tasks"
+
+# 4. Vault notes are linked and searchable.
+echo 'smoke body' | "$koppa" vault create first --title First
+echo 'second body' | "$koppa" vault create second --title Second --link first
+[[ $(field '.backlinks[0]' "$("$koppa" --json vault read first)") == second ]] || fail 'vault link'
+[[ $("$koppa" vault search smoke) == 'first  First' ]] || fail 'vault search'
+echo "smoke: $id succeeded, $crashed recovered, API and vault work"

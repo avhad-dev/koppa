@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "objective": "Create artifact",
+  "acceptance": ["file:artifact.txt:equals:hello koppa\n"],
+  "provider": {
+    "kind": "script",
+    "steps": [
+      { "version": 1, "call": { "tool": "write_file", "path": "artifact.txt", "content": "hello koppa\n" } },
+      { "version": 1, "finish": "done" }
+    ]
+  },
+  "limits": { "max_steps": 10 }
+}

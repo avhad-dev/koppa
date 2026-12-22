@@ -1,0 +1,1 @@
+{"version":1,"objective":"o","acceptance":["file:a:equals:x"],"provider":{"kind":"script","steps":[]},"limits":{"sandbox":false}}

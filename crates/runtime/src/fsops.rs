@@ -16,6 +16,10 @@ const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// Where `write` builds a file. One fixed name: the task lock admits one
+/// writer, which thereby removes what an interrupted one left behind.
+const TMP: &str = ".koppa-tmp";
+
 /// Split a workspace-relative path, rejecting anything that could leave it or
 /// touch Git's own metadata.
 pub fn components(rel: &str) -> Result<Vec<&str>> {
@@ -29,6 +33,9 @@ pub fn components(rel: &str) -> Result<Vec<&str>> {
             Some(s) if matches!(c, Component::Normal(_)) => {
                 if s.eq_ignore_ascii_case(".git") {
                     return bad("path touches Git metadata");
+                }
+                if s.eq_ignore_ascii_case(TMP) {
+                    return bad("path is reserved for Koppa");
                 }
                 parts.push(s);
             }
@@ -86,24 +93,33 @@ pub fn read(root: &Path, rel: &str, max: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
+fn remove_tmp(dir: &OwnedFd) -> Result<()> {
+    match unlinkat(dir, TMP, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Remove what an interrupted `write` to this path left behind.
+pub fn discard_partial(root: &Path, rel: &str) -> Result<()> {
+    remove_tmp(&parent(root, &components(rel)?, false)?)
+}
+
 /// Replace a file atomically and durably, creating parent directories.
 pub fn write(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
     let parts = components(rel)?;
     let dir = parent(root, &parts, true)?;
     let name = parts[parts.len() - 1];
-    let tmp = format!(".koppa-tmp-{}", std::process::id());
-    match unlinkat(&dir, &tmp, AtFlags::empty()) {
-        Ok(()) | Err(Errno::NOENT) => {}
-        Err(e) => return Err(e.into()),
-    }
+    remove_tmp(&dir)?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut f = File::from(openat(&dir, &tmp, flags, Mode::from_raw_mode(0o644))?);
+    let mut f = File::from(openat(&dir, TMP, flags, Mode::from_raw_mode(0o644))?);
     let done = f
         .write_all(bytes)
         .and_then(|()| f.sync_all())
-        .and_then(|()| renameat(&dir, &tmp, &dir, name).map_err(Error::from));
+        .map(|()| crate::checkpoint("before_rename"))
+        .and_then(|()| renameat(&dir, TMP, &dir, name).map_err(Error::from));
     if done.is_err() {
-        let _ = unlinkat(&dir, &tmp, AtFlags::empty());
+        let _ = remove_tmp(&dir);
     }
     done?;
     File::from(dir).sync_all()
@@ -140,6 +156,8 @@ mod tests {
             ".git",
             ".git/config",
             "sub/.GIT/hooks/x",
+            "sub/.koppa-tmp",
+            ".koppa-tmp/x",
             "a/",
             "a\0b",
         ] {

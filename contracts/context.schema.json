@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Context",
+  "description": "What an external provider reads from stdin for each proposal.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "objective", "acceptance", "tools", "history"],
+  "properties": {
+    "version": { "const": 1 },
+    "objective": { "type": "string" },
+    "acceptance": { "type": "array", "items": { "type": "string" } },
+    "tools": { "type": "array", "items": { "type": "string" } },
+    "history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["call", "observation"],
+        "properties": { "call": { "type": "object" }, "observation": {} }
+      }
+    }
+  }
+}

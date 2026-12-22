@@ -10,4 +10,9 @@ if [[ $(uname -s) == Darwin ]] && command -v xcodebuild >/dev/null && xcodebuild
 else
   echo 'NOT_VERIFIED: native iOS target (Xcode unavailable)'
 fi
+cd "$(dirname "$0")/.."
+if ! cargo metadata --locked --offline --format-version=1 >/dev/null 2>&1; then
+  echo 'BLOCKED: crates missing from the local cache; run: cargo fetch --locked' >&2
+  exit 1
+fi
 printf 'Host: %s %s\n' "$(uname -s)" "$(uname -m)"

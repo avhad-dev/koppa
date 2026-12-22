@@ -2,9 +2,13 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod engine;
+pub mod executor;
 pub mod fsops;
+pub mod process;
 pub mod sandbox;
 pub mod store;
+pub mod submission;
 
 /// Lowercase hex SHA-256.
 pub fn sha256_hex(bytes: &[u8]) -> String {

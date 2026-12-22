@@ -20,9 +20,15 @@ struct APIClient {
     }
 
     func tasks() async throws -> [KoppaTask] {
-        let tasks: [KoppaTask] = try await send(request("v1/tasks"))
-        try tasks.forEach { try Self.check($0.version) }
-        return tasks
+        var tasks: [KoppaTask] = []
+        while true {
+            var next = request("v1/tasks")
+            next.url?.append(queryItems: [URLQueryItem(name: "offset", value: String(tasks.count))])
+            let page: [KoppaTask] = try await send(next)
+            if page.isEmpty { return tasks }
+            try page.forEach { try Self.check($0.version) }
+            tasks += page
+        }
     }
 
     func task(_ id: String) async throws -> KoppaTask {

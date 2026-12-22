@@ -49,7 +49,7 @@ violated() { model "$1" "Invariant $2 is violated" "$3"; }
 safe_model() {
   local name
   for name in TypeOK SuccessGate NoDuplicateEffect ExclusiveLease KeysUnique NoStaleFinalize TerminalStable; do
-    grep -qw "$name" formal/tla/TaskLifecycle.cfg || { echo "FAIL: $name is not checked"; return 1; }
+    grep -E '^(INVARIANTS|PROPERTIES) ' formal/tla/TaskLifecycle.cfg | sed 's/\\\*.*//' | grep -qw "$name" || { echo "FAIL: $name is not checked"; return 1; }
   done
   model safe 'Model checking completed. No error has been found.' ''
   # A model that reaches almost nothing would pass vacuously.

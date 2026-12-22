@@ -1,0 +1,1 @@
+{"version":1,"objective":"o","acceptance":["file:a:sha256:0000000000000000000000000000000000000000000000000000000000000000"],"provider":{"kind":"process","argv":["/p"]}}

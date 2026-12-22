@@ -5,7 +5,7 @@
 //! optionally one writable directory at `/workspace`. It has no network, no
 //! host environment, no inherited descriptors and its own PID namespace that
 //! dies with this process.
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -158,6 +158,19 @@ impl Sandbox {
         limits: &Limits,
         stop: impl Fn() -> bool,
     ) -> Result<Output, Unavailable> {
+        self.run_with(argv, workspace, &[], Vec::new(), limits, stop)
+    }
+
+    /// `run` with extra read-only mounts (host path, sandbox path) and stdin.
+    pub fn run_with(
+        &self,
+        argv: &[String],
+        workspace: Option<&Path>,
+        read_only: &[(PathBuf, String)],
+        stdin: Vec<u8>,
+        limits: &Limits,
+        stop: impl Fn() -> bool,
+    ) -> Result<Output, Unavailable> {
         let mut c = self.base(limits)?;
         if let Some(ws) = workspace {
             if !ws.is_dir() {
@@ -167,9 +180,15 @@ impl Sandbox {
                 .arg(ws)
                 .args(["/workspace", "--chdir", "/workspace"]);
         }
+        for (host, inside) in read_only {
+            if !host.exists() {
+                return Err(Unavailable(format!("{} does not exist", host.display())));
+            }
+            c.arg("--ro-bind").arg(host).arg(inside);
+        }
         c.args(["--remount-ro", "/", "--"]).args(argv);
         let mut child = c
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -178,6 +197,11 @@ impl Sandbox {
             capture(child.stdout.take(), limits.output_bytes),
             capture(child.stderr.take(), limits.output_bytes),
         );
+        // A command that never reads must not block us, so feed it from a thread.
+        // It ends when the pipe closes, at the latest when the command dies.
+        if let Some(mut pipe) = child.stdin.take() {
+            std::thread::spawn(move || pipe.write_all(&stdin));
+        }
         let deadline = Instant::now() + limits.wall;
         let mut nap = Duration::from_millis(1);
         let code = loop {
